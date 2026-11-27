@@ -238,44 +238,58 @@ func (s *TimelockInspectionTestSuite) TestIsOperationDone() {
 	// Deploy a new timelock for this test
 	timelockContract := testutils.DeployTimelockContract(&s.Suite, s.ClientA, s.auth, s.publicKey.String())
 
-	// Get the suggested gas price
-	gasPrice, err := s.ClientA.SuggestGasPrice(ctx)
-	s.Require().NoError(err)
-	gasLimit := uint64(30000)
-	to := timelockContract.Address()
+	var (
+		tx      *types.Transaction
+		receipt *types.Receipt
+		err     error
+	)
 
-	pendingNonce, err := s.ClientA.PendingNonceAt(ctx, s.publicKey)
-	s.Require().NoError(err)
+	// TRON does not use the EVM raw-transaction path for value transfers.
+	if s.BlockchainA.Out.Type != "tron" {
+		// Get the suggested gas price
+		gasPrice, err := s.ClientA.SuggestGasPrice(ctx)
+		s.Require().NoError(err)
+		gasLimit := uint64(30000)
+		to := timelockContract.Address()
 
-	txData := &types.LegacyTx{
-		Nonce:    pendingNonce,
-		To:       &to,
-		Value:    big.NewInt(4e15), // 0.004 ETH
-		GasPrice: gasPrice.Mul(gasPrice, big.NewInt(10)),
-		Gas:      gasLimit,
+		pendingNonce, err := s.ClientA.PendingNonceAt(ctx, s.publicKey)
+		s.Require().NoError(err)
+
+		txData := &types.LegacyTx{
+			Nonce:    pendingNonce,
+			To:       &to,
+			Value:    big.NewInt(4e15), // 0.004 ETH
+			GasPrice: gasPrice.Mul(gasPrice, big.NewInt(10)),
+			Gas:      gasLimit,
+		}
+		tx = types.NewTx(txData)
+		// Sign the transaction
+		chainID, ok := new(big.Int).SetString(s.BlockchainA.Out.ChainID, 10)
+		s.Require().True(ok)
+		privateKeyHex := s.Settings.PrivateKeys[0]
+		privateKey, err := crypto.HexToECDSA(privateKeyHex[2:]) // Strip "0x" prefix
+		s.Require().NoError(err)
+		signedTx, err := types.SignTx(tx, types.NewEIP155Signer(chainID), privateKey)
+		s.Require().NoError(err)
+		err = s.ClientA.SendTransaction(ctx, signedTx)
+		s.Require().NoError(err)
+		s.Require().NotEmpty(tx.Hash())
+		receipt, err = testutils.WaitMinedWithTxHash(ctx, s.ClientA, signedTx.Hash())
+		s.Require().NoError(err)
+		s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
 	}
-	tx := types.NewTx(txData)
-	// Sign the transaction
-	chainID, ok := new(big.Int).SetString(s.BlockchainA.Out.ChainID, 10)
-	s.Require().True(ok)
-	privateKeyHex := s.Settings.PrivateKeys[0]
-	privateKey, err := crypto.HexToECDSA(privateKeyHex[2:]) // Strip "0x" prefix
-	s.Require().NoError(err)
-	signedTx, err := types.SignTx(tx, types.NewEIP155Signer(chainID), privateKey)
-	s.Require().NoError(err)
-	err = s.ClientA.SendTransaction(ctx, signedTx)
-	s.Require().NoError(err)
-	s.Require().NotEmpty(tx.Hash())
-	receipt, err := testutils.WaitMinedWithTxHash(ctx, s.ClientA, signedTx.Hash())
-	s.Require().NoError(err)
-	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
 
-	// Schedule a test operation
+	// Schedule a test operation. TRON timelocks are not pre-funded by the EVM
+	// raw-transfer step above, so use a zero-value call there.
+	value := big.NewInt(1)
+	if s.BlockchainA.Out.Type == "tron" {
+		value = big.NewInt(0)
+	}
 	calls := []bindings.RBACTimelockCall{
 		{
-			Target: s.signerAddresses[1],
-			Value:  big.NewInt(1), // 0.001 ETH
-			Data:   nil,           // No data, just an ETH transfer
+			Target: s.publicKey,
+			Value:  value,
+			Data:   nil,
 		},
 	}
 	delay := big.NewInt(0)

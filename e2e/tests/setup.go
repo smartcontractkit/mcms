@@ -131,6 +131,8 @@ func InitializeSharedTestSetup(t *testing.T) *TestSetup {
 
 		switch {
 		case in.TronChainA != nil:
+			ports := freeport.GetN(t, 1)
+			in.TronChainA.Port = strconv.Itoa(ports[0])
 			ethBlockChainOutputA, err = blockchain.NewBlockchainNetwork(in.TronChainA)
 			if err != nil {
 				t.Fatalf("Failed to initialize TRON blockchain: %v", err)
