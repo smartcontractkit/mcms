@@ -8,13 +8,11 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/stretchr/testify/suite"
 
 	e2e "github.com/smartcontractkit/mcms/e2e/tests"
 	testutils "github.com/smartcontractkit/mcms/e2e/utils"
 	"github.com/smartcontractkit/mcms/sdk/evm"
-	"github.com/smartcontractkit/mcms/sdk/evm/bindings"
 )
 
 // InspectionTestSuite defines the test suite
@@ -51,29 +49,10 @@ func (s *InspectionTestSuite) SetupSuite() {
 	s.contractAddress = s.deployContract()
 }
 
-// deployContract is a helper to deploy the contract
+// deployContract is a helper to deploy the contract.
 func (s *InspectionTestSuite) deployContract() string {
-	address, tx, instance, err := bindings.DeployManyChainMultiSig(s.auth, s.ClientA)
-	s.Require().NoError(err, "Failed to deploy contract")
-
-	// Wait for the transaction to be mined
-	receipt, err := bind.WaitMined(context.Background(), s.ClientA, tx)
-	s.Require().NoError(err, "Failed to mine deployment transaction")
-	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
-
-	// Set configurations
-	signerGroups := []uint8{0, 1}   // Two groups: Group 0 and Group 1
-	groupQuorums := [32]uint8{1, 1} // Quorum 1 for both groups
-	groupParents := [32]uint8{0, 0} // Group 0 is its own parent; Group 1's parent is Group 0
-	clearRoot := true
-
-	tx, err = instance.SetConfig(s.auth, s.signerAddresses, signerGroups, groupQuorums, groupParents, clearRoot)
-	s.Require().NoError(err, "Failed to set contract configuration")
-	receipt, err = bind.WaitMined(context.Background(), s.ClientA, tx)
-	s.Require().NoError(err, "Failed to mine configuration transaction")
-	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
-
-	return address.Hex()
+	instance := testutils.DeployMCMSContract(&s.Suite, s.ClientA, s.auth, s.signerAddresses)
+	return instance.Address().Hex()
 }
 
 // TestGetConfig checks contract configuration

@@ -7,21 +7,23 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethclient"
+	cldfevm "github.com/smartcontractkit/chainlink-deployments-framework/chain/evm"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/smartcontractkit/mcms/sdk/evm/bindings"
 )
 
 // DeployMCMSContract is a helper to deploy the MCMS contract
-func DeployMCMSContract(s *suite.Suite, client *ethclient.Client, auth *bind.TransactOpts, signerAddresses []common.Address) *bindings.ManyChainMultiSig {
-	_, tx, instance, err := bindings.DeployManyChainMultiSig(auth, client)
+func DeployMCMSContract(s *suite.Suite, client cldfevm.OnchainClient, auth *bind.TransactOpts, signerAddresses []common.Address) *bindings.ManyChainMultiSig {
+	_, tx, _, err := bindings.DeployManyChainMultiSig(auth, client)
 	s.Require().NoError(err, "Failed to deploy contract")
 
 	// Wait for the transaction to be mined
 	receipt, err := bind.WaitMined(context.Background(), client, tx)
 	s.Require().NoError(err, "Failed to mine deployment transaction")
 	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
+	instance, err := bindings.NewManyChainMultiSig(receipt.ContractAddress, client)
+	s.Require().NoError(err, "Failed to bind deployed contract")
 
 	// Set configurations
 	signerGroups := []uint8{0, 1}   // Two groups: Group 0 and Group 1
@@ -46,8 +48,8 @@ func DeployMCMSContract(s *suite.Suite, client *ethclient.Client, auth *bind.Tra
 }
 
 // DeployTimelockContract is a helper to deploy the Timelock contract
-func DeployTimelockContract(s *suite.Suite, client *ethclient.Client, auth *bind.TransactOpts, adminAddress string) *bindings.RBACTimelock {
-	_, tx, instance, err := bindings.DeployRBACTimelock(
+func DeployTimelockContract(s *suite.Suite, client cldfevm.OnchainClient, auth *bind.TransactOpts, adminAddress string) *bindings.RBACTimelock {
+	_, tx, _, err := bindings.DeployRBACTimelock(
 		auth,
 		client,
 		big.NewInt(0),
@@ -63,6 +65,16 @@ func DeployTimelockContract(s *suite.Suite, client *ethclient.Client, auth *bind
 	receipt, err := bind.WaitMined(context.Background(), client, tx)
 	s.Require().NoError(err, "Failed to mine deployment transaction")
 	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
+	instance, err := bindings.NewRBACTimelock(receipt.ContractAddress, client)
+	s.Require().NoError(err, "Failed to bind deployed contract")
 
 	return instance
+}
+
+// WaitForContractAddress waits for a deployment and returns the address reported by the receipt.
+func WaitForContractAddress(s *suite.Suite, client cldfevm.OnchainClient, tx *types.Transaction) common.Address {
+	receipt, err := bind.WaitMined(context.Background(), client, tx)
+	s.Require().NoError(err, "Failed to mine deployment transaction")
+	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
+	return receipt.ContractAddress
 }

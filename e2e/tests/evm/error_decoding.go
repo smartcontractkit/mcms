@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	cldfevm "github.com/smartcontractkit/chainlink-deployments-framework/chain/evm"
 	"github.com/smartcontractkit/mcms"
 	testutils "github.com/smartcontractkit/mcms/e2e/utils"
 	"github.com/smartcontractkit/mcms/sdk"
@@ -18,7 +19,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/ethclient"
 )
 
 const mcmsABIErrorMsg = "Failed to get MCMS ABI"
@@ -311,7 +311,7 @@ func transferMCMSOwnershipToTimelock(
 	mcmsContract *bindings.ManyChainMultiSig,
 	timelockAddr common.Address,
 	currentOwnerAuth *bind.TransactOpts,
-	client *ethclient.Client,
+	client cldfevm.OnchainClient,
 ) {
 	t.Helper()
 	ctx := t.Context()
@@ -332,7 +332,7 @@ func acceptMCMSOwnership(
 	mcmsContract *bindings.ManyChainMultiSig,
 	timelockContract *bindings.RBACTimelock,
 	timelockAuth *bind.TransactOpts,
-	client *ethclient.Client,
+	client cldfevm.OnchainClient,
 ) {
 	t.Helper()
 	ctx := t.Context()
@@ -518,7 +518,7 @@ func setRootAndVerify(
 	chainSelector mcmtypes.ChainSelector,
 	expectedRoot [32]byte,
 	expectedValidUntil uint32,
-	client *ethclient.Client,
+	client cldfevm.OnchainClient,
 	mcmsContract *bindings.ManyChainMultiSig,
 ) {
 	t.Helper()

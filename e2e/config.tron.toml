@@ -1,0 +1,15 @@
+[settings]
+private_keys = [
+    "0x932a39242805a1b1095638027f26af9664d1d5bf8ab3b7527ee75e7efb2946dd",
+    "0x1c17c9c049d36cde7e5ea99df6c86e0474b04f0e258ab619a1e674f397a17152",
+    "0x458130a239671674746582184711a6f8d633355df1a491b9f3b323576134c2e9"
+]
+
+[tron_config_a]
+chain_id = "3360022319"
+image = "tronbox/tre:2.0.0"
+port = "9090"
+type = "tron"
+
+[tron_config_a.custom_env]
+useDefaultPrivateKey = "true"

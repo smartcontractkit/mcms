@@ -10,12 +10,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/suite"
 
 	chainsel "github.com/smartcontractkit/chain-selectors"
 
+	cldfevm "github.com/smartcontractkit/chainlink-deployments-framework/chain/evm"
 	"github.com/smartcontractkit/mcms"
 	e2e "github.com/smartcontractkit/mcms/e2e/tests"
 	testutils "github.com/smartcontractkit/mcms/e2e/utils"
@@ -64,10 +64,8 @@ func (s *ExecutionTestSuite) SetupSuite() {
 	s.Require().NoError(err, "Invalid private key")
 
 	// Define signer addresses
-	s.signerAddresses = []common.Address{
-		common.HexToAddress("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"),
-		common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
-	}
+	s.signerAddresses = s.SignerAddresses()
+	s.Require().Len(s.signerAddresses, 2)
 
 	// Initialize Chain A
 	chainIDA, ok := new(big.Int).SetString(s.BlockchainA.Out.ChainID, 10)
@@ -694,7 +692,7 @@ func (s *ExecutionTestSuite) defaultTimelockRoleConfig(mcmsAddr common.Address, 
 }
 
 // deployContract is a helper to deploy the contract
-func (s *ExecutionTestSuite) deployTimelockContract(auth *bind.TransactOpts, client *ethclient.Client, mcmsAddress string, roles timelockRoleConfig) *bindings.RBACTimelock {
+func (s *ExecutionTestSuite) deployTimelockContract(auth *bind.TransactOpts, client cldfevm.OnchainClient, mcmsAddress string, roles timelockRoleConfig) *bindings.RBACTimelock {
 	mcmsAddr := common.HexToAddress(mcmsAddress)
 	defaultRoles := s.defaultTimelockRoleConfig(mcmsAddr, auth.From)
 	roleSet := timelockRoleConfig{
@@ -703,7 +701,7 @@ func (s *ExecutionTestSuite) deployTimelockContract(auth *bind.TransactOpts, cli
 		Cancellers: uniqAddresses(append(defaultRoles.Cancellers, roles.Cancellers...)),
 		Bypassers:  uniqAddresses(append(defaultRoles.Bypassers, roles.Bypassers...)),
 	}
-	_, tx, instance, err := bindings.DeployRBACTimelock(
+	_, tx, _, err := bindings.DeployRBACTimelock(
 		auth,
 		client,
 		big.NewInt(0),
@@ -714,24 +712,20 @@ func (s *ExecutionTestSuite) deployTimelockContract(auth *bind.TransactOpts, cli
 		roleSet.Bypassers,
 	)
 	s.Require().NoError(err, "Failed to deploy Timelock contract")
-
-	// Wait for the transaction to be mined
-	receipt, err := bind.WaitMined(context.Background(), client, tx)
-	s.Require().NoError(err, errFailedToMineDeploymentTx)
-	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
+	address := testutils.WaitForContractAddress(&s.Suite, client, tx)
+	instance, err := bindings.NewRBACTimelock(address, client)
+	s.Require().NoError(err, "Failed to bind deployed Timelock contract")
 
 	return instance
 }
 
 // deployMCMSContract deploys ManyChainMultiSig on the given chain
-func (s *ExecutionTestSuite) deployMCMSContract(auth *bind.TransactOpts, client *ethclient.Client) *bindings.ManyChainMultiSig {
-	_, tx, instance, err := bindings.DeployManyChainMultiSig(auth, client)
+func (s *ExecutionTestSuite) deployMCMSContract(auth *bind.TransactOpts, client cldfevm.OnchainClient) *bindings.ManyChainMultiSig {
+	_, tx, _, err := bindings.DeployManyChainMultiSig(auth, client)
 	s.Require().NoError(err, "Failed to deploy MCMS contract")
-
-	// Wait for the transaction to be mined
-	receipt, err := bind.WaitMined(context.Background(), client, tx)
-	s.Require().NoError(err, "Failed to mine MCMS deployment transaction")
-	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
+	address := testutils.WaitForContractAddress(&s.Suite, client, tx)
+	instance, err := bindings.NewManyChainMultiSig(address, client)
+	s.Require().NoError(err, "Failed to bind deployed MCMS contract")
 
 	// Set configurations
 	signerGroups := []uint8{0, 1}   // Two groups: Group 0 and Group 1
@@ -741,7 +735,7 @@ func (s *ExecutionTestSuite) deployMCMSContract(auth *bind.TransactOpts, client 
 
 	tx, err = instance.SetConfig(auth, s.signerAddresses, signerGroups, groupQuorums, groupParents, clearRoot)
 	s.Require().NoError(err, "Failed to set MCMS contract configuration")
-	receipt, err = bind.WaitMined(context.Background(), client, tx)
+	receipt, err := bind.WaitMined(context.Background(), client, tx)
 	s.Require().NoError(err, "Failed to mine MCMS config transaction")
 	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
 

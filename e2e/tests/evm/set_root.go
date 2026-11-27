@@ -46,10 +46,8 @@ func (s *SetRootTestSuite) SetupSuite() {
 	s.Require().NoError(err, "Invalid private key")
 
 	// Define signer addresses
-	s.signerAddresses = []common.Address{
-		common.HexToAddress("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"),
-		common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
-	}
+	s.signerAddresses = s.SignerAddresses()
+	s.Require().Len(s.signerAddresses, 2)
 
 	// Parse ChainID from string to int64
 	chainID, ok := new(big.Int).SetString(s.BlockchainA.Out.ChainID, 10)
@@ -68,13 +66,11 @@ func (s *SetRootTestSuite) SetupSuite() {
 
 // deployMCMSContract is a helper to deploy the MCMS contract with the required configuration for the test.
 func (s *SetRootTestSuite) deployMCMSContract() *bindings.ManyChainMultiSig {
-	_, tx, instance, err := bindings.DeployManyChainMultiSig(s.auth, s.ClientA)
+	_, tx, _, err := bindings.DeployManyChainMultiSig(s.auth, s.ClientA)
 	s.Require().NoError(err, "Failed to deploy contract")
-
-	// Wait for the transaction to be mined
-	receipt, err := bind.WaitMined(context.Background(), s.ClientA, tx)
-	s.Require().NoError(err, "Failed to mine deployment transaction")
-	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
+	address := testutils.WaitForContractAddress(&s.Suite, s.ClientA, tx)
+	instance, err := bindings.NewManyChainMultiSig(address, s.ClientA)
+	s.Require().NoError(err, "Failed to bind deployed contract")
 
 	// Set configurations
 	signerGroups := []uint8{0, 1}   // Two groups: Group 0 and Group 1
@@ -84,7 +80,7 @@ func (s *SetRootTestSuite) deployMCMSContract() *bindings.ManyChainMultiSig {
 
 	tx, err = instance.SetConfig(s.auth, s.signerAddresses, signerGroups, groupQuorums, groupParents, clearRoot)
 	s.Require().NoError(err, "Failed to set contract configuration")
-	receipt, err = bind.WaitMined(context.Background(), s.ClientA, tx)
+	receipt, err := bind.WaitMined(context.Background(), s.ClientA, tx)
 	s.Require().NoError(err, "Failed to mine configuration transaction")
 	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
 
@@ -93,7 +89,7 @@ func (s *SetRootTestSuite) deployMCMSContract() *bindings.ManyChainMultiSig {
 
 // deployContract is a helper to deploy the contract
 func (s *SetRootTestSuite) deployTimelockContract(mcmsAddress string) *bindings.RBACTimelock {
-	_, tx, instance, err := bindings.DeployRBACTimelock(
+	_, tx, _, err := bindings.DeployRBACTimelock(
 		s.auth,
 		s.ClientA,
 		big.NewInt(0),
@@ -104,11 +100,9 @@ func (s *SetRootTestSuite) deployTimelockContract(mcmsAddress string) *bindings.
 		[]common.Address{},
 	)
 	s.Require().NoError(err, "Failed to deploy contract")
-
-	// Wait for the transaction to be mined
-	receipt, err := bind.WaitMined(context.Background(), s.ClientA, tx)
-	s.Require().NoError(err, "Failed to mine deployment transaction")
-	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
+	address := testutils.WaitForContractAddress(&s.Suite, s.ClientA, tx)
+	instance, err := bindings.NewRBACTimelock(address, s.ClientA)
+	s.Require().NoError(err, "Failed to bind deployed contract")
 
 	return instance
 }
@@ -119,7 +113,7 @@ func (s *SetRootTestSuite) TestSetRootProposal() {
 	builder := mcms.NewProposalBuilder()
 	builder.
 		SetVersion("v1").
-		SetValidUntil(1794610529).
+		SetValidUntil(1893456000).
 		SetDescription("proposal to test SetRoot").
 		SetOverridePreviousRoot(true).
 		AddChainMetadata(
@@ -191,7 +185,7 @@ func (s *SetRootTestSuite) TestSetRootTimelockProposal() {
 	builder := mcms.NewTimelockProposalBuilder()
 	builder.
 		SetVersion("v1").
-		SetValidUntil(1794610529).
+		SetValidUntil(1893456000).
 		SetDescription("proposal to test SetRoot").
 		SetOverridePreviousRoot(true).
 		SetAction(mcmtypes.TimelockActionSchedule).

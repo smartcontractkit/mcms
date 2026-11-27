@@ -12,20 +12,25 @@ import (
 	"testing"
 
 	"github.com/aptos-labs/aptos-go-sdk"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/gagliardetto/solana-go/rpc"
 	"github.com/gagliardetto/solana-go/rpc/ws"
 	"github.com/joho/godotenv"
+	chainsel "github.com/smartcontractkit/chain-selectors"
 	"github.com/stretchr/testify/require"
 	"github.com/xssnick/tonutils-go/ton"
 
 	"github.com/smartcontractkit/chainlink-common/pkg/logger"
 	tonchain "github.com/smartcontractkit/chainlink-ton/pkg/ton/chain"
+	"github.com/smartcontractkit/chainlink-tron/relayer/tronevm"
 
 	cslclient "github.com/smartcontractkit/chainlink-sui/relayer/client"
 
 	suisdk "github.com/smartcontractkit/mcms/sdk/sui"
 
+	cldfevm "github.com/smartcontractkit/chainlink-deployments-framework/chain/evm"
 	"github.com/smartcontractkit/chainlink-testing-framework/framework"
 	"github.com/smartcontractkit/chainlink-testing-framework/framework/components/blockchain"
 	"github.com/smartcontractkit/freeport"
@@ -43,6 +48,7 @@ var (
 type Config struct {
 	BlockchainA *blockchain.Input `toml:"evm_config_a"`
 	BlockchainB *blockchain.Input `toml:"evm_config_b"`
+	TronChainA  *blockchain.Input `toml:"tron_config_a"`
 	SolanaChain *blockchain.Input `toml:"solana_config"`
 	AptosChain  *blockchain.Input `toml:"aptos_config"`
 	SuiChain    *blockchain.Input `toml:"sui_config"`
@@ -57,8 +63,8 @@ type Config struct {
 
 // TestSetup holds common setup for E2E test suites
 type TestSetup struct {
-	ClientA          *ethclient.Client
-	ClientB          *ethclient.Client
+	ClientA          cldfevm.OnchainClient
+	ClientB          cldfevm.OnchainClient
 	SolanaClient     *rpc.Client
 	SolanaWSClient   *ws.Client
 	AptosRPCClient   *aptos.NodeClient
@@ -73,12 +79,28 @@ type TestSetup struct {
 	Config
 }
 
+// SignerAddresses derives the two non-deployer signer addresses from config keys.
+func (s *TestSetup) SignerAddresses() []common.Address {
+	if len(s.Settings.PrivateKeys) < 3 {
+		return nil
+	}
+	out := make([]common.Address, 0, 2)
+	for _, idx := range []int{2, 1} {
+		key, err := crypto.HexToECDSA(strings.TrimPrefix(s.Settings.PrivateKeys[idx], "0x"))
+		if err != nil {
+			return nil
+		}
+		out = append(out, crypto.PubkeyToAddress(key.PublicKey))
+	}
+	return out
+}
+
 // InitializeSharedTestSetup ensures the TestSetup is initialized only once
 func InitializeSharedTestSetup(t *testing.T) *TestSetup {
 	t.Helper()
 
-	var ethClientA *ethclient.Client
-	var ethClientB *ethclient.Client
+	var clientA cldfevm.OnchainClient
+	var clientB cldfevm.OnchainClient
 	var ethBlockChainOutputA *blockchain.Output
 	var ethBlockChainOutputB *blockchain.Output
 	setupOnce.Do(func() {
@@ -88,48 +110,60 @@ func InitializeSharedTestSetup(t *testing.T) *TestSetup {
 			t.Fatalf("Failed to load configuration: %v", err)
 		}
 
-		if in.BlockchainA != nil {
-			// Fallback to .env if private_keys is not defined in the config
-			if len(in.Settings.PrivateKeys) == 0 {
-				t.Log("No private_keys found in config. Falling back to .env variable...")
-				err = godotenv.Load("../custom_configs/.env")
-				if err != nil {
-					t.Logf("Failed to load .env file: %v", err)
-				}
-
-				envKeys := os.Getenv("PRIVATE_KEYS_E2E")
-				if envKeys == "" {
-					t.Fatalf("No private_keys found in config,.env or env variables")
-				}
-
-				in.Settings.PrivateKeys = strings.Split(envKeys, ",")
-				t.Logf("Loaded %d private keys from .env", len(in.Settings.PrivateKeys))
-			} else {
-				t.Logf("Loaded %d private keys from config", len(in.Settings.PrivateKeys))
+		// Fallback to .env if private_keys is not defined in the config.
+		if len(in.Settings.PrivateKeys) == 0 {
+			t.Log("No private_keys found in config. Falling back to .env variable...")
+			err = godotenv.Load("../custom_configs/.env")
+			if err != nil {
+				t.Logf("Failed to load .env file: %v", err)
 			}
 
-			// Initialize the blockchain A
+			envKeys := os.Getenv("PRIVATE_KEYS_E2E")
+			if envKeys == "" {
+				t.Fatalf("No private_keys found in config,.env or env variables")
+			}
+
+			in.Settings.PrivateKeys = strings.Split(envKeys, ",")
+			t.Logf("Loaded %d private keys from .env", len(in.Settings.PrivateKeys))
+		} else {
+			t.Logf("Loaded %d private keys from config", len(in.Settings.PrivateKeys))
+		}
+
+		switch {
+		case in.TronChainA != nil:
+			ethBlockChainOutputA, err = blockchain.NewBlockchainNetwork(in.TronChainA)
+			if err != nil {
+				t.Fatalf("Failed to initialize TRON blockchain: %v", err)
+			}
+			// The EVM tooling/MCMS path uses the TRON EVM selector, not the native TRON family.
+			ethBlockChainOutputA.Family = chainsel.FamilyEVM
+			clientA, err = tronevm.NewClient(
+				ethBlockChainOutputA.Nodes[0].ExternalHTTPUrl,
+				strings.TrimPrefix(in.Settings.PrivateKeys[0], "0x"),
+			)
+			if err != nil {
+				t.Fatalf("Failed to initialize TRON EVM client: %v", err)
+			}
+			// Reuse the EVM test suites against the TRON chain.
+			in.BlockchainA = in.TronChainA
+			in.BlockchainA.Out = ethBlockChainOutputA
+		case in.BlockchainA != nil:
 			ethBlockChainOutputA, err = blockchain.NewBlockchainNetwork(in.BlockchainA)
 			if err != nil {
 				t.Fatalf("Failed to initialize blockchain network: %v", err)
 			}
+			clientA, err = ethclient.DialContext(context.Background(), ethBlockChainOutputA.Nodes[0].ExternalWSUrl)
+			if err != nil {
+				t.Fatalf("Failed to initialize Ethereum client: %v", err)
+			}
+		}
 
-			// Initialize the blockchain B
+		if in.BlockchainB != nil {
 			ethBlockChainOutputB, err = blockchain.NewBlockchainNetwork(in.BlockchainB)
 			if err != nil {
 				t.Fatalf("Failed to initialize blockchain network: %v", err)
 			}
-
-			// Initialize Ethereum client A
-			wsURLA := ethBlockChainOutputA.Nodes[0].ExternalWSUrl
-			ethClientA, err = ethclient.DialContext(context.Background(), wsURLA)
-			if err != nil {
-				t.Fatalf("Failed to initialize Ethereum client: %v", err)
-			}
-
-			// Initialize Ethereum client B
-			wsURLB := ethBlockChainOutputB.Nodes[0].ExternalWSUrl
-			ethClientB, err = ethclient.DialContext(context.Background(), wsURLB)
+			clientB, err = ethclient.DialContext(context.Background(), ethBlockChainOutputB.Nodes[0].ExternalWSUrl)
 			if err != nil {
 				t.Fatalf("Failed to initialize Ethereum client: %v", err)
 			}
@@ -263,8 +297,8 @@ func InitializeSharedTestSetup(t *testing.T) *TestSetup {
 		}
 
 		sharedSetup = &TestSetup{
-			ClientA:          ethClientA,
-			ClientB:          ethClientB,
+			ClientA:          clientA,
+			ClientB:          clientB,
 			SolanaClient:     solanaClient,
 			SolanaWSClient:   solanaWsClient,
 			AptosRPCClient:   aptosClient,

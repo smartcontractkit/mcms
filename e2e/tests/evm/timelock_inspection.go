@@ -51,10 +51,8 @@ func (s *TimelockInspectionTestSuite) SetupSuite() {
 	s.Require().NoError(err, "Invalid private key")
 
 	// Define signer addresses
-	s.signerAddresses = []common.Address{
-		common.HexToAddress("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"),
-		common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
-	}
+	s.signerAddresses = s.SignerAddresses()
+	s.Require().Len(s.signerAddresses, 2)
 
 	// Parse ChainID from string to int64
 	chainID, ok := new(big.Int).SetString(s.BlockchainA.Out.ChainID, 10)
@@ -258,8 +256,8 @@ func (s *TimelockInspectionTestSuite) TestIsOperationDone() {
 	}
 	tx := types.NewTx(txData)
 	// Sign the transaction
-	chainID, err := s.ClientA.NetworkID(ctx)
-	s.Require().NoError(err)
+	chainID, ok := new(big.Int).SetString(s.BlockchainA.Out.ChainID, 10)
+	s.Require().True(ok)
 	privateKeyHex := s.Settings.PrivateKeys[0]
 	privateKey, err := crypto.HexToECDSA(privateKeyHex[2:]) // Strip "0x" prefix
 	s.Require().NoError(err)
