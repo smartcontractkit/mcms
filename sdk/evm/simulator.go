@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum"
@@ -101,7 +102,23 @@ func (s *Simulator) SimulateOperation(
 	}
 	if len(code) == 0 {
 		// A call to an account with no code is a no-op or value transfer.
-		// It cannot revert from contract execution, so there is nothing to simulate.
+		// The only execution failure is insufficient balance.
+		if additionalFields.Value != nil && additionalFields.Value.Sign() > 0 {
+			from := common.HexToAddress(metadata.MCMAddress)
+			balanceReader, ok := s.client.(interface {
+				BalanceAt(context.Context, common.Address, *big.Int) (*big.Int, error)
+			})
+			if !ok {
+				return errors.New("client does not support balance reads for value-transfer simulation")
+			}
+			balance, err := balanceReader.BalanceAt(ctx, from, nil)
+			if err != nil {
+				return fmt.Errorf("failed to read balance for %s: %w", from, err)
+			}
+			if balance.Cmp(additionalFields.Value) < 0 {
+				return fmt.Errorf("insufficient balance for value transfer: have %s, need %s", balance, additionalFields.Value)
+			}
+		}
 		return nil
 	}
 

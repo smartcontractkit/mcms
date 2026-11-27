@@ -293,6 +293,9 @@ func (s *TimelockInspectionTestSuite) TestIsOperationDone() {
 	s.Require().NoError(err)
 	s.Require().Equal(types.ReceiptStatusSuccessful, receipt.Status)
 
+	before, err := s.ClientA.BalanceAt(ctx, s.signerAddresses[1], nil)
+	s.Require().NoError(err)
+
 	// Use `Eventually` to wait for the transaction to be mined and the operation to be done
 	s.Require().Eventually(func() bool {
 		// Attempt to execute the batch
@@ -315,6 +318,10 @@ func (s *TimelockInspectionTestSuite) TestIsOperationDone() {
 
 		return isOpDone
 	}, 5*time.Second, 500*time.Millisecond, "Operation was not completed in time")
+
+	after, err := s.ClientA.BalanceAt(ctx, s.signerAddresses[1], nil)
+	s.Require().NoError(err)
+	s.Require().Equal(big.NewInt(1), new(big.Int).Sub(after, before))
 }
 
 // TestGetMinDelay tests the GetMinDelay method
