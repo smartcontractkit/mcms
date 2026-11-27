@@ -137,7 +137,7 @@ func InitializeSharedTestSetup(t *testing.T) *TestSetup {
 			}
 			// The EVM tooling/MCMS path uses the TRON EVM selector, not the native TRON family.
 			ethBlockChainOutputA.Family = chainsel.FamilyEVM
-			clientA, err = tronevm.NewClient(
+			clientA, err = tronevm.NewClientFromHex(
 				ethBlockChainOutputA.Nodes[0].ExternalHTTPUrl,
 				strings.TrimPrefix(in.Settings.PrivateKeys[0], "0x"),
 			)
