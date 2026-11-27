@@ -101,8 +101,12 @@ func (s *Simulator) SimulateOperation(
 		return err
 	}
 	if len(code) == 0 {
-		// A call to an account with no code is a no-op or value transfer.
-		// The only execution failure is insufficient balance.
+		// Keep EVM semantics for all chains: CALL to an account without code
+		// succeeds unless a value transfer has insufficient balance.
+		//
+		// This is handled locally because TRON's TRE JSON-RPC rejects eth_call
+		// to an EOA with "Smart contract is not exist". The branch is generic,
+		// not TRON-specific, and preserves standard EVM behavior on every chain.
 		if additionalFields.Value != nil && additionalFields.Value.Sign() > 0 {
 			from := common.HexToAddress(metadata.MCMAddress)
 			balanceReader, ok := s.client.(interface {
