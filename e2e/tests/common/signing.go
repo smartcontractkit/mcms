@@ -18,6 +18,9 @@ import (
 	testutils "github.com/smartcontractkit/mcms/e2e/utils"
 )
 
+// fixtureSigningKey is the fixed key used by proposal-testing.json and its expected signature.
+const fixtureSigningKey = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+
 // SigningTestSuite tests signing a proposal and converting back to a file
 type SigningTestSuite struct {
 	suite.Suite
@@ -47,12 +50,12 @@ func (s *SigningTestSuite) TestReadAndSign() {
 	signable, err := mcms.NewSignable(proposal, inspectors)
 	s.Require().NoError(err)
 	signature, err := signable.SignAndAppend(
-		mcms.NewPrivateKeySigner(testutils.ParsePrivateKey(s.Settings.PrivateKeys[1])),
+		mcms.NewPrivateKeySigner(testutils.ParsePrivateKey(fixtureSigningKey)),
 	)
 	s.Require().NoError(err)
 	expected := types.Signature{
-		R: common.HexToHash("0x1ed7807767b09344df63797fa4986ce092730813922ce01563062cf51728ac34"),
-		S: common.HexToHash("0x556721244f77182c1130a5ee8d78ac7067cef52662dbb57b4132c6ec567ecbc8"),
+		R: common.HexToHash("0xfadfad48c6c8a7e2af4dfcf257002cdc52eb0654e50a6ea9bc3c42a995858265"),
+		S: common.HexToHash("0x3b401f8d2bb9b66b51c0e3aec2e179f40431f50e45cd21e96aba7e5f291e91a4"),
 		V: 0,
 	}
 	s.Require().Equal(expected, signature)
