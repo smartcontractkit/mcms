@@ -95,7 +95,17 @@ func (s *Simulator) SimulateOperation(
 	}
 
 	toAddr := common.HexToAddress(operation.Transaction.To)
-	_, err := s.client.CallContract(ctx, ethereum.CallMsg{
+	code, err := s.client.CodeAt(ctx, toAddr, nil)
+	if err != nil {
+		return err
+	}
+	if len(code) == 0 {
+		// A call to an account with no code is a no-op or value transfer.
+		// It cannot revert from contract execution, so there is nothing to simulate.
+		return nil
+	}
+
+	_, err = s.client.CallContract(ctx, ethereum.CallMsg{
 		From:  common.HexToAddress(metadata.MCMAddress),
 		To:    &toAddr,
 		Value: additionalFields.Value,

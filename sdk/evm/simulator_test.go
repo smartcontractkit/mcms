@@ -122,6 +122,8 @@ func TestSimulator_ExecuteOperation(t *testing.T) {
 					AdditionalFields: json.RawMessage(`{"value": 0}`)},
 			},
 			mockSetup: func(m *evm_mocks.ContractDeployBackend) {
+				m.EXPECT().CodeAt(mock.Anything, mock.Anything, mock.Anything).
+					Return([]byte{1}, nil)
 				// Successful tx send
 				m.EXPECT().CallContract(mock.Anything, mock.Anything, mock.Anything).
 					Return(nil, nil)
