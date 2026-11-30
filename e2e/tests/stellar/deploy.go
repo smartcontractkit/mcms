@@ -126,8 +126,8 @@ func deployStellarMCMSContract(
 	return contractID
 }
 
-// deployStellarTimelockContract deploys and initializes an RBAC timelock with
-// zero min delay. saltPrefix keeps deployment salts unique across suites.
+// deployStellarTimelockContract creates an RBAC timelock with zero min delay
+// and the given roles. saltPrefix keeps deployment salts unique across suites.
 func deployStellarTimelockContract(
 	t *testing.T,
 	deployer *stellardeployer.Deployer,
@@ -144,13 +144,11 @@ func deployStellarTimelockContract(
 		[]byte(fmt.Sprintf("stellar_%s_timelock_%d", saltPrefix, deploymentID)),
 	))
 
-	contractID, err := deployer.DeployContractBytes(t.Context(), wasm, salt)
+	ctorArgs, err := timelockbindings.ConstructorArgs(0, roles.Proposers, roles.Cancellers, roles.Bypassers)
+	require.NoError(t, err, "failed to encode Stellar timelock constructor args")
+
+	contractID, err := deployer.DeployContractBytesWithArgs(t.Context(), wasm, salt, ctorArgs)
 	require.NoError(t, err, "failed to deploy Stellar timelock")
-
-	client := timelockbindings.NewTimelockClient(deployer, contractID)
-
-	err = client.Initialize(t.Context(), 0, roles.Proposers, roles.Cancellers, roles.Bypassers)
-	require.NoError(t, err, "failed to initialize Stellar timelock")
 
 	return contractID
 }
