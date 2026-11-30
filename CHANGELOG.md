@@ -1,5 +1,12 @@
 # @smartcontractkit/mcms
 
+## [0.56.3](https://github.com/smartcontractkit/mcms/compare/v0.56.2...v0.56.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* **solana:** treat missing timelock operation PDA as not pending/ready/done ([#924](https://github.com/smartcontractkit/mcms/issues/924)) ([dcce552](https://github.com/smartcontractkit/mcms/commit/dcce552312c2a1dbfcd8c69ce8053c24139f8562))
+
 ## [0.56.2](https://github.com/smartcontractkit/mcms/compare/v0.56.1...v0.56.2) (2026-11-20)
 
 
