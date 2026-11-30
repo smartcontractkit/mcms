@@ -45,6 +45,24 @@ func mockGetAccountInfo(
 	}).Once()
 }
 
+// mockGetAccountInfoNotFound mocks a getAccountInfo call for an account that
+// does not exist on chain: the RPC succeeds but returns a null account value.
+func mockGetAccountInfoNotFound(t *testing.T, mockJSONRPCClient *mocks.JSONRPCClient, account solana.PublicKey) {
+	t.Helper()
+
+	mockJSONRPCClient.EXPECT().CallForInto(anyContext, mock.Anything, "getAccountInfo", []any{
+		account, rpc.M{"commitment": rpc.CommitmentConfirmed, "encoding": solana.EncodingBase64},
+	},
+	).RunAndReturn(func(_ context.Context, output any, _ string, _ []any) error {
+		result, ok := output.(**rpc.GetAccountInfoResult)
+		require.True(t, ok)
+
+		*result = &rpc.GetAccountInfoResult{Value: nil}
+
+		return nil
+	}).Once()
+}
+
 func mockGetAccountOwner(
 	t *testing.T, mockJSONRPCClient *mocks.JSONRPCClient, account solana.PublicKey, owner solana.PublicKey,
 	mockError error,

@@ -68,24 +68,25 @@ func (t TimelockInspector) GetCancellers(ctx context.Context, address string) ([
 // ---------------------
 // Implementation of these IsOperations are based on the rust implementation at
 // https://github.com/smartcontractkit/chainlink-ccip/blob/main/chains/solana/contracts/programs/timelock/src/state/operation.rs#L33
+//
+// An operation whose PDA account does not exist (i.e. it was never scheduled)
+// is reported as not being an operation / not pending / not ready / not done,
+// without an error. This matches the EVM inspector, which returns false for
+// unknown operation IDs.
 // ---------------------
 
 func (t TimelockInspector) IsOperation(ctx context.Context, address string, opID [32]byte) (bool, error) {
-	_, err := t.getOpData(ctx, address, opID)
+	_, found, err := t.getOpData(ctx, address, opID)
 	if err != nil {
-		if errors.Is(err, rpc.ErrNotFound) {
-			return false, nil
-		}
-
 		return false, err
 	}
 
-	return true, nil
+	return found, nil
 }
 
 func (t TimelockInspector) IsOperationPending(ctx context.Context, address string, opID [32]byte) (bool, error) {
-	op, err := t.getOpData(ctx, address, opID)
-	if err != nil {
+	op, found, err := t.getOpData(ctx, address, opID)
+	if err != nil || !found {
 		return false, err
 	}
 
@@ -93,8 +94,8 @@ func (t TimelockInspector) IsOperationPending(ctx context.Context, address strin
 }
 
 func (t TimelockInspector) IsOperationReady(ctx context.Context, address string, opID [32]byte) (bool, error) {
-	op, err := t.getOpData(ctx, address, opID)
-	if err != nil {
+	op, found, err := t.getOpData(ctx, address, opID)
+	if err != nil || !found {
 		return false, err
 	}
 
@@ -122,8 +123,8 @@ func (t TimelockInspector) IsOperationReady(ctx context.Context, address string,
 }
 
 func (t TimelockInspector) IsOperationDone(ctx context.Context, address string, opID [32]byte) (bool, error) {
-	op, err := t.getOpData(ctx, address, opID)
-	if err != nil {
+	op, found, err := t.getOpData(ctx, address, opID)
+	if err != nil || !found {
 		return false, err
 	}
 
@@ -149,24 +150,32 @@ func (t TimelockInspector) GetMinDelay(ctx context.Context, address string) (uin
 	return configAccount.MinDelay, nil
 }
 
-func (t TimelockInspector) getOpData(ctx context.Context, address string, opID [32]byte) (timelock.Operation, error) {
+// getOpData fetches the timelock operation account for opID. found is false
+// (with a nil error) when the operation PDA account does not exist on chain.
+func (t TimelockInspector) getOpData(
+	ctx context.Context, address string, opID [32]byte,
+) (op timelock.Operation, found bool, err error) {
 	programID, seed, err := ParseContractAddress(address)
 	if err != nil {
-		return timelock.Operation{}, err
+		return timelock.Operation{}, false, err
 	}
 
 	pda, err := FindTimelockOperationPDA(programID, seed, opID)
 	if err != nil {
-		return timelock.Operation{}, err
+		return timelock.Operation{}, false, err
 	}
 
 	var opAccount timelock.Operation
 	err = solanaCommon.GetAccountDataBorshInto(ctx, t.client, pda, rpc.CommitmentConfirmed, &opAccount)
 	if err != nil {
-		return timelock.Operation{}, err
+		if errors.Is(err, rpc.ErrNotFound) {
+			return timelock.Operation{}, false, nil
+		}
+
+		return timelock.Operation{}, false, err
 	}
 
-	return opAccount, nil
+	return opAccount, true, nil
 }
 
 func (t TimelockInspector) getRoleAccessList(ctx context.Context, address string, role timelock.Role) ([]string, error) {

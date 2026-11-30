@@ -278,6 +278,13 @@ func TestTimelockInspector_IsOperation(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "operation account does not exist",
+			setup: func(mockJSONRPCClient *mocks.JSONRPCClient) {
+				mockGetAccountInfoNotFound(t, mockJSONRPCClient, operationPDA)
+			},
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -331,6 +338,13 @@ func TestTimelockInspector_IsOperationPending(t *testing.T) {
 				mockGetAccountInfo(t, mockJSONRPCClient, operationPDA, operation, errors.New("rpc error"))
 			},
 			wantErr: "rpc error",
+		},
+		{
+			name: "operation account does not exist",
+			setup: func(mockJSONRPCClient *mocks.JSONRPCClient) {
+				mockGetAccountInfoNotFound(t, mockJSONRPCClient, operationPDA)
+			},
+			want: false,
 		},
 	}
 
@@ -442,6 +456,13 @@ func TestTimelockInspector_IsOperationReady(t *testing.T) {
 			},
 			wantErr: "failed to get block time: nil value",
 		},
+		{
+			name: "operation account does not exist",
+			setup: func(mockJSONRPCClient *mocks.JSONRPCClient) {
+				mockGetAccountInfoNotFound(t, mockJSONRPCClient, operationPDA)
+			},
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -495,6 +516,13 @@ func TestIsOperationDone(t *testing.T) {
 				mockGetAccountInfo(t, mockJSONRPCClient, operationPDA, operation, errors.New("rpc error"))
 			},
 			wantErr: "rpc error",
+		},
+		{
+			name: "operation account does not exist",
+			setup: func(mockJSONRPCClient *mocks.JSONRPCClient) {
+				mockGetAccountInfoNotFound(t, mockJSONRPCClient, operationPDA)
+			},
+			want: false,
 		},
 	}
 
