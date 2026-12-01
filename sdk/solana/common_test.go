@@ -16,6 +16,7 @@ import (
 
 	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/gagliardetto/solana-go/rpc/jsonrpc"
 
 	cpiStubBindings "github.com/smartcontractkit/chainlink-ccip/chains/solana/gobindings/v0_1_1/external_program_cpi_stub"
 	mcmBindings "github.com/smartcontractkit/chainlink-ccip/chains/solana/gobindings/v0_1_1/mcm"
@@ -239,6 +240,149 @@ func TestSendAndConfirm(t *testing.T) {
 				require.Nil(t, gotTransaction)
 				require.ErrorContains(t, err, tt.wantErr)
 			}
+		})
+	}
+}
+
+func TestSendTransaction(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	auth, err := solana.NewRandomPrivateKey()
+	require.NoError(t, err)
+	mcmConfigPDA, err := FindConfigPDA(testMCMProgramID, testPDASeed)
+	require.NoError(t, err)
+	instruction, err := mcmBindings.NewAcceptOwnershipInstruction(testPDASeed, mcmConfigPDA, auth.PublicKey()).ValidateAndBuild()
+	require.NoError(t, err)
+
+	signature := "KCXrjxMUkZ8mYmYB8uTKyCzHuAEHFwgRy7McRsrSPA9MndPjkPtsc2zA82ZKh9mBxB41REzghVMCTGLuNqWkzhp"
+	simulationErr := &jsonrpc.RPCError{
+		Code:    -32002,
+		Message: "Transaction simulation failed: Error processing Instruction 0: custom program error: 0x1",
+		Data: map[string]any{
+			"err": map[string]any{"InstructionError": []any{float64(0), map[string]any{"Custom": float64(1)}}},
+			"logs": []any{
+				"Program 11111111111111111111111111111111 invoke [1]",
+				"Program log: Instruction: InitializeOperation",
+				"",
+				"Program log: Create",
+				"Program log: Allocate space",
+				"Program log: Assign",
+				"Transfer: insufficient lamports 0, need 2039280",
+			},
+		},
+	}
+	blockhashNotFoundErr := &jsonrpc.RPCError{
+		Code:    -32002,
+		Message: "Transaction simulation failed: Blockhash not found",
+		Data:    map[string]any{"err": "BlockhashNotFound", "logs": []any{}},
+	}
+	nodeBehindErr := &jsonrpc.RPCError{Code: -32005, Message: "Node is behind by 42 slots"}
+
+	tests := []struct {
+		name      string
+		retries   int
+		setup     func(*mocks.JSONRPCClient)
+		wantErr   []string
+		wantNoErr []string
+		wantCode  int
+	}{
+		{
+			name:    "success: transient error is retried",
+			retries: 3,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, 10, nil)
+				mockSendTransactionCall(t, client, errors.New("connection reset by peer"))
+				mockSendTransactionCall(t, client, nodeBehindErr)
+				mockSendTransactionCall(t, client, nil)
+				mockConfirmTransaction(t, client, 20, signature, nil, &rpc.TransactionMeta{})
+			},
+		},
+		{
+			name:    "success: expired blockhash is refreshed and retried",
+			retries: 3,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, 10, nil)
+				mockSendTransactionCall(t, client, blockhashNotFoundErr)
+				mockGetLatestBlockhash(t, client, 11, nil)
+				mockSendTransactionCall(t, client, nil)
+				mockConfirmTransaction(t, client, 20, signature, nil, &rpc.TransactionMeta{})
+			},
+		},
+		{
+			name:    "failure: simulation error returns after one send with readable logs",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, 10, nil)
+				mockSendTransactionCall(t, client, simulationErr) // .Once(): a second send fails the test
+			},
+			wantErr: []string{
+				"rpc error -32002: Transaction simulation failed: Error processing Instruction 0: custom program error: 0x1",
+				`err: {"InstructionError":[0,{"Custom":1}]}`,
+				"logs: Program log: Instruction: InitializeOperation; Program log: Create; Program log: Allocate space; " +
+					"Program log: Assign; Transfer: insufficient lamports 0, need 2039280",
+			},
+			wantNoErr: []string{"(*jsonrpc.RPCError)", "invoke [1]"},
+			wantCode:  -32002,
+		},
+		{
+			name:    "failure: retries run out and the first error is kept",
+			retries: 2,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, 10, nil)
+				mockSendTransactionCall(t, client, nodeBehindErr)
+				mockSendTransactionCall(t, client, blockhashNotFoundErr)
+				mockGetLatestBlockhash(t, client, 11, nil)
+			},
+			wantErr: []string{
+				"send transaction failed after 2 attempts",
+				"first error: rpc error -32005: Node is behind by 42 slots",
+				"last error: rpc error -32002: Transaction simulation failed: Blockhash not found; err: BlockhashNotFound",
+			},
+			wantCode: -32005,
+		},
+		{
+			name:    "failure: retries run out with the same error",
+			retries: 2,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, 10, nil)
+				mockSendTransactionCall(t, client, nodeBehindErr)
+				mockSendTransactionCall(t, client, nodeBehindErr)
+			},
+			wantErr:   []string{"send transaction failed after 2 attempts: rpc error -32005: Node is behind by 42 slots"},
+			wantNoErr: []string{"first error"},
+			wantCode:  -32005,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mockJSONRPCClient := mocks.NewJSONRPCClient(t)
+			client := rpc.NewWithCustomRPCClient(mockJSONRPCClient)
+			tt.setup(mockJSONRPCClient)
+
+			got, err := sendTransaction(ctx, client, []solana.Instruction{instruction}, auth, rpc.CommitmentConfirmed,
+				WithRetries(tt.retries), WithDelay(0))
+
+			if len(tt.wantErr) == 0 {
+				require.NoError(t, err)
+				require.NotNil(t, got)
+
+				return
+			}
+
+			require.Error(t, err)
+			require.Nil(t, got)
+			for _, want := range tt.wantErr {
+				require.ErrorContains(t, err, want)
+			}
+			for _, notWant := range tt.wantNoErr {
+				require.NotContains(t, err.Error(), notWant)
+			}
+			var rpcErr *jsonrpc.RPCError
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, tt.wantCode, rpcErr.Code)
 		})
 	}
 }
