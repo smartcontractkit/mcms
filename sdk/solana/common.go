@@ -3,10 +3,13 @@ package solana
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/smartcontractkit/mcms/sdk"
@@ -16,6 +19,7 @@ import (
 	"github.com/gagliardetto/solana-go"
 	computebudget "github.com/gagliardetto/solana-go/programs/compute-budget"
 	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/gagliardetto/solana-go/rpc/jsonrpc"
 
 	"github.com/smartcontractkit/chainlink-ccip/chains/solana/gobindings/v0_1_1/mcm"
 	"github.com/smartcontractkit/chainlink-ccip/chains/solana/gobindings/v0_1_1/timelock"
@@ -217,8 +221,15 @@ func chunkIndexes(numItems int, chunkSize int) [][2]int {
 }
 
 type sendTransactionOptions struct {
-	retries          int
-	delay            time.Duration
+	// retries is how many times an RPC call is tried, and how many sends may fail before one is accepted.
+	retries int
+	// delay is the wait between retried RPC calls and between signature status polls.
+	delay time.Duration
+	// resendInterval is the wait between two sends of the same signed transaction.
+	resendInterval time.Duration
+	// preflightRetries is how many sends may fail preflight simulation (other than
+	// BlockhashNotFound) before sendTransaction gives up.
+	preflightRetries int
 	skipPreflight    bool
 	computeUnitLimit fees.ComputeUnitLimit
 	computeUnitPrice fees.ComputeUnitPrice
@@ -239,9 +250,14 @@ var defaultSendTransactionOptions = func() *sendTransactionOptions {
 	// computeUnitLimit := getenv("MCMS_SOLANA_COMPUTE_UNIT_LIMIT", 0, strconv.Atoi)
 	computeUnitLimit := getenv("MCMS_SOLANA_COMPUTE_UNIT_LIMIT", computebudget.MAX_COMPUTE_UNIT_LIMIT, strconv.Atoi)
 
+	resendInterval := getenv("MCMS_SOLANA_RESEND_INTERVAL", 2000, strconv.Atoi)  //nolint:mnd
+	preflightRetries := getenv("MCMS_SOLANA_PREFLIGHT_RETRIES", 3, strconv.Atoi) //nolint:mnd
+
 	return &sendTransactionOptions{
 		retries:          retries,
 		delay:            time.Millisecond * time.Duration(delay),
+		resendInterval:   time.Millisecond * time.Duration(resendInterval),
+		preflightRetries: preflightRetries,
 		skipPreflight:    skipPreflight,
 		computeUnitPrice: fees.ComputeUnitPrice(computeUnitPrice),
 		computeUnitLimit: fees.ComputeUnitLimit(computeUnitLimit),
@@ -298,7 +314,7 @@ func sendTransaction(
 	for range sendTransactionOptions.retries {
 		hashRes, errBlockHash = rpcClient.GetLatestBlockhash(ctx, rpc.CommitmentConfirmed)
 		if errBlockHash != nil {
-			logger.Infof("GetLatestBlockhash error:", errBlockHash)
+			logger.Infof("GetLatestBlockhash error: %v", errBlockHash)
 			time.Sleep(sendTransactionOptions.delay)
 
 			continue
@@ -307,7 +323,7 @@ func sendTransaction(
 		break
 	}
 	if errBlockHash != nil {
-		logger.Infof("GetLatestBlockhash error after retries:", errBlockHash)
+		logger.Infof("GetLatestBlockhash error after retries: %v", errBlockHash)
 		return nil, errBlockHash
 	}
 
@@ -334,7 +350,7 @@ func sendTransaction(
 	_, err = tx.Sign(func(pub solana.PublicKey) *solana.PrivateKey {
 		priv, ok := signers[pub]
 		if !ok {
-			logger.Infof("ERROR: Missing signer private key for %s\n", pub)
+			logger.Infof("ERROR: Missing signer private key for %s", pub)
 		}
 
 		return &priv
@@ -343,42 +359,19 @@ func sendTransaction(
 		return nil, err
 	}
 
-	var txsig solana.Signature
-	for range sendTransactionOptions.retries {
-		txOpts := rpc.TransactionOpts{SkipPreflight: sendTransactionOptions.skipPreflight, PreflightCommitment: commitment}
-		txsig, err = rpcClient.SendTransactionWithOpts(ctx, tx, txOpts)
-		if err != nil {
-			logger.Infof("Error sending transaction:", err)
-			time.Sleep(sendTransactionOptions.delay)
-
-			continue
-		}
-
-		break
+	sender := &signedTxSender{
+		client:               rpcClient,
+		tx:                   tx,
+		sig:                  tx.Signatures[0],
+		lastValidBlockHeight: hashRes.Value.LastValidBlockHeight,
+		minContextSlot:       hashRes.Context.Slot,
+		commitment:           commitment,
+		opts:                 sendTransactionOptions,
+		logger:               logger,
 	}
-	// If tx failed with rpc error, we should not retry as confirmation will never happen
+	txsig, err := sender.sendAndConfirm(ctx)
 	if err != nil {
 		return nil, err
-	}
-
-	var txStatus rpc.ConfirmationStatusType
-	count := 0
-	for txStatus != rpc.ConfirmationStatusConfirmed && txStatus != rpc.ConfirmationStatusFinalized {
-		if count > sendTransactionOptions.retries {
-			return nil, fmt.Errorf("unable to find transaction within timeout (sig: %v)", txsig)
-		}
-		count++
-		statusRes, sigErr := rpcClient.GetSignatureStatuses(ctx, true, txsig)
-		if sigErr != nil {
-			logger.Infof("GetSignaturesStatuses error: %v", sigErr)
-			time.Sleep(sendTransactionOptions.delay)
-
-			continue
-		}
-		if statusRes != nil && len(statusRes.Value) > 0 && statusRes.Value[0] != nil {
-			txStatus = statusRes.Value[0].ConfirmationStatus
-		}
-		time.Sleep(sendTransactionOptions.delay)
 	}
 
 	v := uint64(0)
@@ -388,7 +381,7 @@ func sendTransaction(
 	for range sendTransactionOptions.retries {
 		transactionRes, errGetTx = rpcClient.GetTransaction(ctx, txsig, txOpts)
 		if errGetTx != nil {
-			logger.Infof("GetTransaction error:", err)
+			logger.Infof("GetTransaction error: %v", errGetTx)
 			time.Sleep(sendTransactionOptions.delay)
 
 			continue
@@ -408,6 +401,367 @@ func sendTransaction(
 	}
 
 	return transactionRes, nil
+}
+
+// ErrTransactionExpired means that the blockhash of a transaction expired and the transaction did
+// not land. The transaction can never land after that, so sending the same instructions again in
+// a new transaction is safe.
+var ErrTransactionExpired = errors.New("transaction expired without landing")
+
+// signedTxSender sends one signed transaction and waits until it lands.
+//
+// It never signs the transaction again. A new signature makes a new transaction: if an earlier
+// send landed although its response was lost, both transactions could execute, and not every
+// instruction is safe to run twice (for example mcm append_signatures). Instead, it resends the
+// same signed bytes, which can execute at most once, until the transaction reaches the requested
+// commitment or its blockhash expires. This follows the Solana "Retrying transactions" guide and
+// Agave's send_and_confirm_transactions_in_parallel client.
+type signedTxSender struct {
+	client               *rpc.Client
+	tx                   *solana.Transaction
+	sig                  solana.Signature
+	lastValidBlockHeight uint64
+	minContextSlot       uint64
+	commitment           rpc.CommitmentType
+	opts                 *sendTransactionOptions
+	logger               sdk.Logger
+
+	firstErr, lastErr error
+}
+
+type sendOutcome int
+
+const (
+	sendAccepted        sendOutcome = iota // the node accepted the transaction, or it already landed
+	sendRetry                              // the result is unknown: resend the same bytes later
+	sendPreflightFailed                    // the preflight simulation failed; the node did not forward it
+	sendInvalid                            // the node cannot decode or sanitize the transaction
+)
+
+// sendAndConfirm returns the signature once the transaction reaches s.commitment.
+//
+// Each opts.resendInterval it sends the same bytes and checks the block height. Between sends it
+// polls the signature status each opts.delay. Until a send is accepted:
+//
+//   - transient errors (network, rate limits, node unhealthy, BlockhashNotFound from a lagging
+//     node) are retried, up to opts.retries sends;
+//   - preflight failures are retried up to opts.preflightRetries sends, because a lagging node can
+//     miss state that a previous transaction created, and then the simulation error is returned;
+//   - an invalid transaction (-32602) returns at once.
+//
+// When the blockhash expires before the transaction lands, it returns ErrTransactionExpired.
+func (s *signedTxSender) sendAndConfirm(ctx context.Context) (solana.Signature, error) {
+	accepted := false
+	sendAttempts, preflightFailures := 0, 0
+	var nextSend time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return solana.Signature{}, fmt.Errorf("transaction %s may still land until block height %d: %w",
+				s.sig, s.lastValidBlockHeight, err)
+		}
+
+		sentNow := false
+		if !time.Now().Before(nextSend) {
+			if !accepted && sendAttempts >= s.opts.retries {
+				s.logger.Infof("Unable to send transaction %s after %d attempts; waiting for its blockhash to expire",
+					s.sig, sendAttempts)
+
+				return s.awaitExpiry(ctx)
+			}
+			nextSend = time.Now().Add(s.opts.resendInterval)
+			sentNow = true
+			if !accepted {
+				sendAttempts++
+			}
+
+			switch s.send(ctx, accepted) {
+			case sendAccepted:
+				accepted = true
+			case sendInvalid:
+				return solana.Signature{}, s.sendError(sendAttempts)
+			case sendPreflightFailed:
+				preflightFailures++
+				if preflightFailures >= s.opts.preflightRetries && !s.landed(ctx, false) {
+					return solana.Signature{}, s.sendError(sendAttempts)
+				}
+			case sendRetry:
+			}
+		}
+
+		if s.landed(ctx, true) {
+			return s.sig, nil
+		}
+
+		if sentNow {
+			expired, err := s.blockhashExpired(ctx, rpc.CommitmentConfirmed)
+			if err != nil {
+				s.logger.Infof("GetBlockHeight error: %v", err)
+			}
+			if expired {
+				return s.awaitExpiry(ctx)
+			}
+		}
+
+		time.Sleep(s.opts.delay)
+	}
+}
+
+// send sends the signed transaction once. After a send was accepted, it skips the preflight
+// simulation and only logs errors, since the transaction is already on its way.
+func (s *signedTxSender) send(ctx context.Context, accepted bool) sendOutcome {
+	txOpts := rpc.TransactionOpts{
+		SkipPreflight: s.opts.skipPreflight || accepted,
+		// Simulate at the commitment the blockhash was fetched at, on a node that has reached the
+		// slot of that blockhash, so that a lagging node does not report BlockhashNotFound.
+		PreflightCommitment: rpc.CommitmentConfirmed,
+		MinContextSlot:      &s.minContextSlot,
+	}
+	_, err := s.client.SendTransactionWithOpts(ctx, s.tx, txOpts)
+	if err == nil {
+		return sendAccepted
+	}
+
+	err = newReadableRPCError(err)
+	s.logger.Infof("Error sending transaction %s: %v", s.sig, err)
+	if accepted {
+		return sendAccepted
+	}
+	if s.firstErr == nil {
+		s.firstErr = err
+	}
+	s.lastErr = err
+
+	var sendErr *rpcSendError
+	if !errors.As(err, &sendErr) {
+		return sendRetry
+	}
+
+	switch {
+	case sendErr.isAlreadyProcessed():
+		s.logger.Infof("Transaction %s was already processed by an earlier send", s.sig)
+		return sendAccepted
+	case sendErr.isInvalidParams():
+		return sendInvalid
+	case sendErr.isBlockhashNotFound():
+		return sendRetry
+	case sendErr.isPreflightFailure():
+		return sendPreflightFailed
+	default:
+		return sendRetry
+	}
+}
+
+// landed reports whether the transaction has a status. If atCommitment is true, the status must
+// have reached s.commitment.
+func (s *signedTxSender) landed(ctx context.Context, atCommitment bool) bool {
+	res, err := s.client.GetSignatureStatuses(ctx, false, s.sig)
+	if err != nil {
+		s.logger.Infof("GetSignatureStatuses error: %v", err)
+		return false
+	}
+	if res == nil || len(res.Value) == 0 || res.Value[0] == nil {
+		return false
+	}
+
+	return !atCommitment || reachedCommitment(res.Value[0].ConfirmationStatus, s.commitment)
+}
+
+func (s *signedTxSender) blockhashExpired(ctx context.Context, commitment rpc.CommitmentType) (bool, error) {
+	height, err := s.client.GetBlockHeight(ctx, commitment)
+	if err != nil {
+		return false, err
+	}
+
+	return height > s.lastValidBlockHeight, nil
+}
+
+// awaitExpiry waits until a finalized block is past the last valid block height of the
+// transaction, then looks the signature up once more. After that point no block can include the
+// transaction, and any block that did include it is finalized, so the lookup is final.
+func (s *signedTxSender) awaitExpiry(ctx context.Context) (solana.Signature, error) {
+	for rpcErrors := 0; ; {
+		expired, err := s.blockhashExpired(ctx, rpc.CommitmentFinalized)
+		if expired {
+			break
+		}
+		if err != nil {
+			rpcErrors++
+			if rpcErrors > s.opts.retries {
+				return solana.Signature{}, fmt.Errorf("unable to check whether transaction %s expired: %w%s",
+					s.sig, err, s.sendErrorSuffix())
+			}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return solana.Signature{}, fmt.Errorf("transaction %s may still land until block height %d: %w",
+				s.sig, s.lastValidBlockHeight, ctxErr)
+		}
+		time.Sleep(max(s.opts.resendInterval, s.opts.delay))
+	}
+
+	res, err := s.client.GetSignatureStatuses(ctx, true, s.sig)
+	if err != nil {
+		return solana.Signature{}, fmt.Errorf("transaction %s expired, but unable to check whether it landed: %w%s",
+			s.sig, err, s.sendErrorSuffix())
+	}
+	if res != nil && len(res.Value) > 0 && res.Value[0] != nil {
+		s.logger.Infof("Transaction %s landed before its blockhash expired", s.sig)
+		return s.sig, nil
+	}
+
+	return solana.Signature{}, fmt.Errorf("%w: signature %s, last valid block height %d%s",
+		ErrTransactionExpired, s.sig, s.lastValidBlockHeight, s.sendErrorSuffix())
+}
+
+// sendError returns the send errors. It keeps the first error, because a later error such as
+// BlockhashNotFound can hide the real cause.
+func (s *signedTxSender) sendError(attempts int) error {
+	if attempts == 1 {
+		return s.lastErr
+	}
+	if s.firstErr.Error() == s.lastErr.Error() {
+		return fmt.Errorf("send transaction failed after %d attempts: %w", attempts, s.lastErr)
+	}
+
+	return fmt.Errorf("send transaction failed after %d attempts: first error: %w; last error: %w",
+		attempts, s.firstErr, s.lastErr)
+}
+
+func (s *signedTxSender) sendErrorSuffix() string {
+	switch {
+	case s.firstErr == nil:
+		return ""
+	case s.firstErr.Error() == s.lastErr.Error():
+		return fmt.Sprintf(" (send error: %v)", s.lastErr)
+	default:
+		return fmt.Sprintf(" (first send error: %v; last send error: %v)", s.firstErr, s.lastErr)
+	}
+}
+
+func reachedCommitment(status rpc.ConfirmationStatusType, commitment rpc.CommitmentType) bool {
+	switch commitment { //nolint:exhaustive // other commitment levels are deprecated
+	case rpc.CommitmentFinalized:
+		return status == rpc.ConfirmationStatusFinalized
+	case rpc.CommitmentProcessed:
+		return status != ""
+	default:
+		return status == rpc.ConfirmationStatusConfirmed || status == rpc.ConfirmationStatusFinalized
+	}
+}
+
+// Error codes and TransactionError names that a Solana RPC node returns from sendTransaction.
+// solana-go does not define them. See the Agave sources:
+// rpc-client-api/src/custom_error.rs, rpc/src/rpc.rs (send_transaction) and
+// the TransactionError enum in the solana-transaction-error crate.
+const (
+	// rpcCodeInvalidParams is the standard JSON-RPC 2.0 "invalid params" code. sendTransaction
+	// returns it when the transaction cannot be decoded, sanitized or resolved.
+	rpcCodeInvalidParams = -32602
+	// rpcCodePreflightFailure is JSON_RPC_SERVER_ERROR_SEND_TRANSACTION_PREFLIGHT_FAILURE. The node
+	// simulated the transaction and the simulation failed. Data holds the simulation result.
+	rpcCodePreflightFailure = -32002
+
+	txErrBlockhashNotFound = "BlockhashNotFound"
+	txErrAlreadyProcessed  = "AlreadyProcessed"
+
+	maxSimulationLogLines = 5
+)
+
+// rpcSendError is a readable form of a *jsonrpc.RPCError. The Error method of jsonrpc.RPCError
+// returns a debug dump of the struct. rpcSendError shows only the RPC message, the simulation
+// error and the last lines of the simulation logs.
+type rpcSendError struct {
+	rpcErr *jsonrpc.RPCError
+	txErr  any
+	logs   []string
+}
+
+// newReadableRPCError wraps err in an rpcSendError if err is a *jsonrpc.RPCError.
+// Other errors are returned unchanged.
+func newReadableRPCError(err error) error {
+	var rpcErr *jsonrpc.RPCError
+	if !errors.As(err, &rpcErr) {
+		return err
+	}
+
+	sendErr := &rpcSendError{rpcErr: rpcErr}
+	data, ok := rpcErr.Data.(map[string]any)
+	if !ok {
+		return sendErr
+	}
+	sendErr.txErr = data["err"]
+
+	rawLogs, _ := data["logs"].([]any)
+	for i := len(rawLogs) - 1; i >= 0 && len(sendErr.logs) < maxSimulationLogLines; i-- {
+		if line, isString := rawLogs[i].(string); isString && strings.TrimSpace(line) != "" {
+			sendErr.logs = append(sendErr.logs, line)
+		}
+	}
+	slices.Reverse(sendErr.logs)
+
+	return sendErr
+}
+
+func (e *rpcSendError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "rpc error %d: %s", e.rpcErr.Code, e.rpcErr.Message)
+	if e.txErr != nil {
+		b.WriteString("; err: ")
+		b.WriteString(formatTxErr(e.txErr))
+	}
+	if len(e.logs) > 0 {
+		b.WriteString("; logs: ")
+		b.WriteString(strings.Join(e.logs, "; "))
+	}
+
+	return b.String()
+}
+
+func (e *rpcSendError) Unwrap() error {
+	return e.rpcErr
+}
+
+func (e *rpcSendError) isPreflightFailure() bool {
+	return e.rpcErr.Code == rpcCodePreflightFailure
+}
+
+func (e *rpcSendError) isInvalidParams() bool {
+	return e.rpcErr.Code == rpcCodeInvalidParams
+}
+
+func (e *rpcSendError) isBlockhashNotFound() bool {
+	return e.hasTxErr(txErrBlockhashNotFound, "blockhash not found")
+}
+
+func (e *rpcSendError) isAlreadyProcessed() bool {
+	return e.hasTxErr(txErrAlreadyProcessed, "already been processed")
+}
+
+// hasTxErr reports whether this is a preflight failure with the TransactionError name. If the RPC
+// response has no err data, it looks for messageText in the RPC message.
+func (e *rpcSendError) hasTxErr(name, messageText string) bool {
+	if !e.isPreflightFailure() {
+		return false
+	}
+	if e.txErr != nil {
+		s, ok := e.txErr.(string)
+		return ok && s == name
+	}
+
+	return strings.Contains(strings.ToLower(e.rpcErr.Message), messageText)
+}
+
+// formatTxErr formats a TransactionError from the RPC response, for example
+// "BlockhashNotFound" or {"InstructionError":[0,{"Custom":1}]}.
+func formatTxErr(txErr any) string {
+	if s, ok := txErr.(string); ok {
+		return s
+	}
+	encoded, err := json.Marshal(txErr)
+	if err != nil {
+		return fmt.Sprintf("%v", txErr)
+	}
+
+	return string(encoded)
 }
 
 func getenv[T any](key string, defaultValue T, converter func(string) (T, error)) T {
