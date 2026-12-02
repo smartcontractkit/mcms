@@ -278,80 +278,225 @@ func TestSendTransaction(t *testing.T) {
 		Data:    map[string]any{"err": "BlockhashNotFound", "logs": []any{}},
 	}
 	nodeBehindErr := &jsonrpc.RPCError{Code: -32005, Message: "Node is behind by 42 slots"}
+	alreadyProcessedErr := &jsonrpc.RPCError{
+		Code:    -32002,
+		Message: "Transaction simulation failed: This transaction has already been processed",
+		Data:    map[string]any{"err": "AlreadyProcessed", "logs": []any{}},
+	}
+	invalidParamsErr := &jsonrpc.RPCError{
+		Code:    -32602,
+		Message: "invalid transaction: Transaction failed to sanitize accounts offsets correctly",
+	}
+
+	// The blockhash from mockGetLatestBlockhash is valid until block height 10.
+	const lastValid = 10
+	notLanded := func(client *mocks.JSONRPCClient) { mockSignatureStatus(t, client, 0, "") }
+	notExpired := func(client *mocks.JSONRPCClient) {
+		mockGetBlockHeight(t, client, rpc.CommitmentConfirmed, lastValid-5)
+	}
+	confirmed := func(client *mocks.JSONRPCClient) {
+		mockConfirmTransaction(t, client, 20, signature, nil, &rpc.TransactionMeta{})
+	}
 
 	tests := []struct {
-		name      string
-		retries   int
-		setup     func(*mocks.JSONRPCClient)
-		wantErr   []string
-		wantNoErr []string
-		wantCode  int
+		name             string
+		retries          int
+		preflightRetries int // 0 means 3
+		setup            func(*mocks.JSONRPCClient)
+		wantSends        int
+		wantErr          []string
+		wantNoErr        []string
+		wantErrIs        error
+		wantCode         int // 0 skips the errors.As check
 	}{
 		{
-			name:    "success: transient error is retried",
-			retries: 3,
-			setup: func(client *mocks.JSONRPCClient) {
-				mockGetLatestBlockhash(t, client, 10, nil)
-				mockSendTransactionCall(t, client, errors.New("connection reset by peer"))
-				mockSendTransactionCall(t, client, nodeBehindErr)
-				mockSendTransactionCall(t, client, nil)
-				mockConfirmTransaction(t, client, 20, signature, nil, &rpc.TransactionMeta{})
-			},
-		},
-		{
-			name:    "success: expired blockhash is refreshed and retried",
-			retries: 3,
-			setup: func(client *mocks.JSONRPCClient) {
-				mockGetLatestBlockhash(t, client, 10, nil)
-				mockSendTransactionCall(t, client, blockhashNotFoundErr)
-				mockGetLatestBlockhash(t, client, 11, nil)
-				mockSendTransactionCall(t, client, nil)
-				mockConfirmTransaction(t, client, 20, signature, nil, &rpc.TransactionMeta{})
-			},
-		},
-		{
-			name:    "failure: simulation error returns after one send with readable logs",
+			name:    "success: transient errors are resent with the same signature",
 			retries: 500,
 			setup: func(client *mocks.JSONRPCClient) {
-				mockGetLatestBlockhash(t, client, 10, nil)
-				mockSendTransactionCall(t, client, simulationErr) // .Once(): a second send fails the test
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, errors.New("connection reset by peer"))
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, nodeBehindErr)
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, nil)
+				confirmed(client)
 			},
+			wantSends: 3,
+		},
+		{
+			name:    "success: BlockhashNotFound resends the same signed transaction without a new blockhash",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil) // .Once(): a second blockhash request fails the test
+				mockSendTransactionCall(t, client, blockhashNotFoundErr)
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, nil)
+				confirmed(client)
+			},
+			wantSends: 2,
+		},
+		{
+			name:    "success: AlreadyProcessed after a lost response is treated as sent",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, errors.New("context deadline exceeded"))
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, alreadyProcessedErr)
+				confirmed(client)
+			},
+			wantSends: 2,
+		},
+		{
+			name:    "success: accepted transaction is resent until it is confirmed",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, nil)
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, nodeBehindErr) // ignored once a send was accepted
+				mockSignatureStatus(t, client, 20, rpc.ConfirmationStatusProcessed)
+				notExpired(client)
+				mockSendTransactionCall(t, client, nil)
+				confirmed(client)
+			},
+			wantSends: 3,
+		},
+		{
+			name:    "success: preflight failure from a lagging node clears on resend",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, simulationErr)
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, nil)
+				confirmed(client)
+			},
+			wantSends: 2,
+		},
+		{
+			name:             "success: preflight failure, but an earlier send already landed",
+			retries:          500,
+			preflightRetries: 1,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, simulationErr)
+				mockSignatureStatus(t, client, 20, rpc.ConfirmationStatusProcessed)
+				confirmed(client)
+			},
+			wantSends: 1,
+		},
+		{
+			name:    "success: blockhash expired, but the transaction landed",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, nil)
+				notLanded(client)
+				mockGetBlockHeight(t, client, rpc.CommitmentConfirmed, lastValid+1)
+				mockGetBlockHeight(t, client, rpc.CommitmentFinalized, lastValid+1)
+				mockSignatureStatus(t, client, 20, rpc.ConfirmationStatusFinalized)
+				mockGetTransaction(t, client, 20, signature, nil, &rpc.TransactionMeta{})
+			},
+			wantSends: 1,
+		},
+		{
+			name:    "failure: invalid params returns after one send",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, invalidParamsErr)
+			},
+			wantSends: 1,
+			wantErr:   []string{"rpc error -32602: invalid transaction: Transaction failed to sanitize accounts offsets correctly"},
+			wantNoErr: []string{"attempts"},
+			wantCode:  -32602,
+		},
+		{
+			name:             "failure: simulation error with one preflight attempt returns after one send",
+			retries:          500,
+			preflightRetries: 1,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, simulationErr)
+				notLanded(client)
+			},
+			wantSends: 1,
+			wantErr:   []string{"rpc error -32002: Transaction simulation failed"},
+			wantNoErr: []string{"attempts"},
+			wantCode:  -32002,
+		},
+		{
+			name:    "failure: simulation error stops after the preflight retries with readable logs",
+			retries: 500,
+			setup: func(client *mocks.JSONRPCClient) {
+				mockGetLatestBlockhash(t, client, lastValid, nil)
+				mockSendTransactionCall(t, client, simulationErr)
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, simulationErr)
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, simulationErr)
+				notLanded(client)
+			},
+			wantSends: 3,
 			wantErr: []string{
-				"rpc error -32002: Transaction simulation failed: Error processing Instruction 0: custom program error: 0x1",
+				"send transaction failed after 3 attempts: " +
+					"rpc error -32002: Transaction simulation failed: Error processing Instruction 0: custom program error: 0x1",
 				`err: {"InstructionError":[0,{"Custom":1}]}`,
 				"logs: Program log: Instruction: InitializeOperation; Program log: Create; Program log: Allocate space; " +
 					"Program log: Assign; Transfer: insufficient lamports 0, need 2039280",
 			},
-			wantNoErr: []string{"(*jsonrpc.RPCError)", "invoke [1]"},
+			wantNoErr: []string{"(*jsonrpc.RPCError)", "invoke [1]", "first error"},
 			wantCode:  -32002,
 		},
 		{
-			name:    "failure: retries run out and the first error is kept",
-			retries: 2,
+			name:    "failure: blockhash expires without the transaction landing",
+			retries: 500,
 			setup: func(client *mocks.JSONRPCClient) {
-				mockGetLatestBlockhash(t, client, 10, nil)
+				mockGetLatestBlockhash(t, client, lastValid, nil)
 				mockSendTransactionCall(t, client, nodeBehindErr)
-				mockSendTransactionCall(t, client, blockhashNotFoundErr)
-				mockGetLatestBlockhash(t, client, 11, nil)
+				notLanded(client)
+				mockGetBlockHeight(t, client, rpc.CommitmentConfirmed, lastValid+1)
+				mockGetBlockHeight(t, client, rpc.CommitmentFinalized, lastValid) // finalized lags behind
+				mockGetBlockHeight(t, client, rpc.CommitmentFinalized, lastValid+1)
+				notLanded(client)
 			},
+			wantSends: 1,
 			wantErr: []string{
-				"send transaction failed after 2 attempts",
-				"first error: rpc error -32005: Node is behind by 42 slots",
-				"last error: rpc error -32002: Transaction simulation failed: Blockhash not found; err: BlockhashNotFound",
+				"transaction expired without landing: signature ",
+				"last valid block height 10 (send error: rpc error -32005: Node is behind by 42 slots)",
 			},
-			wantCode: -32005,
+			wantErrIs: ErrTransactionExpired,
 		},
 		{
-			name:    "failure: retries run out with the same error",
+			name:    "failure: sends run out, then the expiry check keeps the first and last errors",
 			retries: 2,
 			setup: func(client *mocks.JSONRPCClient) {
-				mockGetLatestBlockhash(t, client, 10, nil)
+				mockGetLatestBlockhash(t, client, lastValid, nil)
 				mockSendTransactionCall(t, client, nodeBehindErr)
-				mockSendTransactionCall(t, client, nodeBehindErr)
+				notLanded(client)
+				notExpired(client)
+				mockSendTransactionCall(t, client, blockhashNotFoundErr)
+				notLanded(client)
+				notExpired(client)
+				mockGetBlockHeight(t, client, rpc.CommitmentFinalized, lastValid+1)
+				notLanded(client)
 			},
-			wantErr:   []string{"send transaction failed after 2 attempts: rpc error -32005: Node is behind by 42 slots"},
-			wantNoErr: []string{"first error"},
-			wantCode:  -32005,
+			wantSends: 2,
+			wantErr: []string{
+				"transaction expired without landing",
+				"first send error: rpc error -32005: Node is behind by 42 slots",
+				"last send error: rpc error -32002: Transaction simulation failed: Blockhash not found; err: BlockhashNotFound",
+			},
+			wantErrIs: ErrTransactionExpired,
 		},
 	}
 	for _, tt := range tests {
@@ -362,8 +507,24 @@ func TestSendTransaction(t *testing.T) {
 			client := rpc.NewWithCustomRPCClient(mockJSONRPCClient)
 			tt.setup(mockJSONRPCClient)
 
+			preflightRetries := tt.preflightRetries
+			if preflightRetries == 0 {
+				preflightRetries = 3
+			}
+			noWaits := func(opts *sendTransactionOptions) {
+				opts.preflightRetries = preflightRetries
+				opts.resendInterval = 0
+			}
+
 			got, err := sendTransaction(ctx, client, []solana.Instruction{instruction}, auth, rpc.CommitmentConfirmed,
-				WithRetries(tt.retries), WithDelay(0))
+				WithRetries(tt.retries), WithDelay(0), noWaits)
+
+			// Every send must carry the same signed transaction: it is never signed again.
+			sent := sentTransactions(t, mockJSONRPCClient)
+			require.Len(t, sent, tt.wantSends)
+			for _, tx := range sent[1:] {
+				require.Equal(t, sent[0], tx)
+			}
 
 			if len(tt.wantErr) == 0 {
 				require.NoError(t, err)
@@ -380,9 +541,14 @@ func TestSendTransaction(t *testing.T) {
 			for _, notWant := range tt.wantNoErr {
 				require.NotContains(t, err.Error(), notWant)
 			}
-			var rpcErr *jsonrpc.RPCError
-			require.ErrorAs(t, err, &rpcErr)
-			require.Equal(t, tt.wantCode, rpcErr.Code)
+			if tt.wantErrIs != nil {
+				require.ErrorIs(t, err, tt.wantErrIs)
+			}
+			if tt.wantCode != 0 {
+				var rpcErr *jsonrpc.RPCError
+				require.ErrorAs(t, err, &rpcErr)
+				require.Equal(t, tt.wantCode, rpcErr.Code)
+			}
 		})
 	}
 }

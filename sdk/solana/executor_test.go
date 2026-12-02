@@ -17,6 +17,7 @@ import (
 
 	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/gagliardetto/solana-go/rpc/jsonrpc"
 
 	bindings "github.com/smartcontractkit/chainlink-ccip/chains/solana/gobindings/v0_1_1/mcm"
 
@@ -474,6 +475,26 @@ func TestIsAccountAlreadyInUseError(t *testing.T) {
 				(string) (len=74) "Program 11111111111111111111111111111111 failed: custom program error: 0x0",
 				(string) (len=90) "Program 5vNJx78mz7KVMjhuipyr9jKBKcMrKYGdjGkgE4LUmjKk consumed 7202 of 200000 compute units",
 			`),
+			want: true,
+		},
+		{
+			name: "readable send error with the Allocate line before the last log lines",
+			err: fmt.Errorf("unable to send instruction: %w", newReadableRPCError(&jsonrpc.RPCError{
+				Code:    -32002,
+				Message: "Transaction simulation failed: Error processing Instruction 0: custom program error: 0x0",
+				Data: map[string]any{
+					"err": map[string]any{"InstructionError": []any{float64(0), map[string]any{"Custom": float64(0)}}},
+					"logs": []any{
+						"Program 11111111111111111111111111111111 invoke [2]",
+						"Allocate: account Address { address: DKvwoHhcRMZwsedUvJqmsNuat52WdcYQD7agqMjJybbF, base: None } already in use",
+						"Program 11111111111111111111111111111111 failed: custom program error: 0x0",
+						"Program log: AnchorError occurred. Error Code: AccountAlreadyInUse.",
+						"Program log: Left: 1",
+						"Program 5vNJx78mz7KVMjhuipyr9jKBKcMrKYGdjGkgE4LUmjKk consumed 7202 of 200000 compute units",
+						"Program 5vNJx78mz7KVMjhuipyr9jKBKcMrKYGdjGkgE4LUmjKk failed: custom program error: 0x0",
+					},
+				},
+			})),
 			want: true,
 		},
 		{

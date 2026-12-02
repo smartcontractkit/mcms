@@ -161,12 +161,72 @@ func mockGetLatestBlockhash(t *testing.T, client *mocks.JSONRPCClient, lastBlock
 		result, ok := output.(**rpc.GetLatestBlockhashResult)
 		require.True(t, ok)
 
-		*result = &rpc.GetLatestBlockhashResult{Value: &rpc.LatestBlockhashResult{
-			Blockhash:            solana.MustHashFromBase58(randomPublicKey(t).String()),
-			LastValidBlockHeight: lastBlockHeight,
-		}}
+		*result = &rpc.GetLatestBlockhashResult{
+			RPCContext: rpc.RPCContext{Context: rpc.Context{Slot: lastBlockHeight + 100}},
+			Value: &rpc.LatestBlockhashResult{
+				Blockhash:            solana.MustHashFromBase58(randomPublicKey(t).String()),
+				LastValidBlockHeight: lastBlockHeight,
+			},
+		}
 
 		return mockError
+	}).Once()
+}
+
+// mockSignatureStatus expects one getSignatureStatuses call. An empty status returns
+// a nil status, which means that the node does not know the signature.
+func mockSignatureStatus(t *testing.T, client *mocks.JSONRPCClient, slot uint64, status rpc.ConfirmationStatusType) {
+	t.Helper()
+
+	client.EXPECT().CallForInto(
+		anyContext, mock.Anything, "getSignatureStatuses", mock.Anything,
+	).RunAndReturn(func(_ context.Context, output any, _ string, _ []any) error {
+		result, ok := output.(**rpc.GetSignatureStatusesResult)
+		require.True(t, ok)
+		*result = &rpc.GetSignatureStatusesResult{Value: []*rpc.SignatureStatusesResult{nil}}
+		if status != "" {
+			(*result).Value[0] = &rpc.SignatureStatusesResult{
+				Slot:               slot,
+				Confirmations:      ptrTo(uint64(2)),
+				ConfirmationStatus: status,
+			}
+		}
+
+		return nil
+	}).Once()
+}
+
+// sentTransactions returns the encoded transaction of each sendTransaction call made on client.
+func sentTransactions(t *testing.T, client *mocks.JSONRPCClient) []string {
+	t.Helper()
+
+	var sent []string
+	for _, call := range client.Calls {
+		if call.Method != "CallForInto" || call.Arguments.String(2) != "sendTransaction" {
+			continue
+		}
+		params, ok := call.Arguments.Get(3).([]any)
+		require.True(t, ok)
+		encoded, ok := params[0].(string)
+		require.True(t, ok)
+		sent = append(sent, encoded)
+	}
+
+	return sent
+}
+
+// mockGetBlockHeight expects one getBlockHeight call at the given commitment.
+func mockGetBlockHeight(t *testing.T, client *mocks.JSONRPCClient, commitment rpc.CommitmentType, height uint64) {
+	t.Helper()
+
+	client.EXPECT().CallForInto(
+		anyContext, mock.Anything, "getBlockHeight", []any{rpc.M{"commitment": commitment}},
+	).RunAndReturn(func(_ context.Context, output any, _ string, _ []any) error {
+		result, ok := output.(*uint64)
+		require.True(t, ok)
+		*result = height
+
+		return nil
 	}).Once()
 }
 
@@ -195,21 +255,16 @@ func mockConfirmTransaction(
 ) {
 	t.Helper()
 
-	client.EXPECT().CallForInto(
-		anyContext, mock.Anything, "getSignatureStatuses", mock.Anything,
-	).RunAndReturn(func(_ context.Context, output any, _ string, _ []any) error {
-		result, ok := output.(**rpc.GetSignatureStatusesResult)
-		require.True(t, ok)
-		*result = &rpc.GetSignatureStatusesResult{
-			Value: []*rpc.SignatureStatusesResult{{
-				Slot:               slot,
-				Confirmations:      ptrTo(uint64(2)),
-				ConfirmationStatus: rpc.ConfirmationStatusConfirmed,
-			}},
-		}
+	mockSignatureStatus(t, client, slot, rpc.ConfirmationStatusConfirmed)
+	mockGetTransaction(t, client, slot, signature, blockTime, transactionMeta)
+}
 
-		return nil
-	}).Once()
+// mockGetTransaction expects one getTransaction call.
+func mockGetTransaction(
+	t *testing.T, client *mocks.JSONRPCClient, slot uint64, signature string,
+	blockTime *solana.UnixTimeSeconds, transactionMeta *rpc.TransactionMeta,
+) {
+	t.Helper()
 
 	client.EXPECT().CallForInto(
 		anyContext, mock.Anything, "getTransaction", mock.Anything,
