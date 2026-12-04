@@ -107,10 +107,10 @@ func TestTimelockExecutor_Execute(t *testing.T) {
 
 		client.EXPECT().RunGetMethod(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			Return(ton.NewExecutionResult([]any{
-				big.NewInt(0), // ValidAfter
-				big.NewInt(5), // OpFinalizationTimeout
-				big.NewInt(0), // OpPendingID
-				big.NewInt(0), // OpPendingExecutionLt
+				big.NewInt(0),              // ValidAfter
+				big.NewInt(5),              // OpFinalizationTimeout
+				big.NewInt(0),              // OpPendingID
+				cell.BeginCell().EndCell(), // legacy opPendingCalls dict
 			}), nil)
 
 		// Mock send message
