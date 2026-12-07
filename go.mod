@@ -32,7 +32,7 @@ require (
 	github.com/smartcontractkit/chainlink-stellar/bindings v0.0.0-20261201142319-00480c1597ce
 	github.com/smartcontractkit/chainlink-stellar/deployment v0.0.0-20261201142319-00480c1597ce
 	github.com/smartcontractkit/chainlink-sui v0.0.0-20260630144638-b69f16bdddd8
-	github.com/smartcontractkit/chainlink-testing-framework/framework v0.16.9
+	github.com/smartcontractkit/chainlink-testing-framework/framework v0.17.3
 	github.com/smartcontractkit/chainlink-ton v1.0.5-0.20261207115200-61c9709944d5
 	github.com/smartcontractkit/chainlink-ton/cciplib v0.1.1-0.20261207115200-61c9709944d5
 	github.com/smartcontractkit/freeport v0.1.3-0.20250828155247-add56fa28aad
