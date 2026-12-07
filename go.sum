@@ -774,8 +774,8 @@ github.com/smartcontractkit/chainlink-stellar/deployment v0.0.0-20261201142319-0
 github.com/smartcontractkit/chainlink-stellar/deployment v0.0.0-20261201142319-00480c1597ce/go.mod h1:t89h7xRGUQN73HI4b3/MvPAI2+ETk0PBijI4B6K6nvw=
 github.com/smartcontractkit/chainlink-sui v0.0.0-20260630144638-b69f16bdddd8 h1:3exBy63KSpPPrJok93HmDzECh/iMtNv0cWyPPH8u1aw=
 github.com/smartcontractkit/chainlink-sui v0.0.0-20260630144638-b69f16bdddd8/go.mod h1:EhVSzBDITnheg03bg1TRdaoMDY5GkLjepmbuIq2+qPY=
-github.com/smartcontractkit/chainlink-testing-framework/framework v0.16.9 h1:vMQhRsScpLqy7pVFoyATGgcNuwcQh0QFT8f3rAcQ8ew=
-github.com/smartcontractkit/chainlink-testing-framework/framework v0.16.9/go.mod h1:0AyKX9qZxTh2yLe/wyluhMESv9LxEB5KZrqcC4jvr9c=
+github.com/smartcontractkit/chainlink-testing-framework/framework v0.17.3 h1:7YqOM8ha5Blblq3ksggCrxuYjeJZSs07dPLgHlVXvCY=
+github.com/smartcontractkit/chainlink-testing-framework/framework v0.17.3/go.mod h1:0AyKX9qZxTh2yLe/wyluhMESv9LxEB5KZrqcC4jvr9c=
 github.com/smartcontractkit/chainlink-testing-framework/seth v1.51.5 h1:RwZXxdIAOyjp6cwc9Quxgr38k8r7ACz+Lxh9o/A6oH0=
 github.com/smartcontractkit/chainlink-testing-framework/seth v1.51.5/go.mod h1:kHYJnZUqiPF7/xN5273prV+srrLJkS77GbBXHLKQpx0=
 github.com/smartcontractkit/chainlink-ton v1.0.5-0.20261207115200-61c9709944d5 h1:H+KD4I3PniwtBBovXcF/ET/A+nf4Lpl1qt2CNk9z+98=
