@@ -1,5 +1,17 @@
 # @smartcontractkit/mcms
 
+## [0.57.0](https://github.com/smartcontractkit/mcms/compare/v0.56.3...v0.57.0) (2026-12-07)
+
+
+### Features
+
+* **stellar:** create Timelock through its constructor ([#933](https://github.com/smartcontractkit/mcms/issues/933)) ([984994c](https://github.com/smartcontractkit/mcms/commit/984994cdf19d5b5dcfd59e26d8e5d3f2a2a46027))
+
+
+### Bug Fixes
+
+* **deps:** bump chainlink-ton for legacy getOpPendingInfo ([#938](https://github.com/smartcontractkit/mcms/issues/938)) ([6c017bc](https://github.com/smartcontractkit/mcms/commit/6c017bc32d34ff262c9eea945fde1e494a324096))
+
 ## [0.56.3](https://github.com/smartcontractkit/mcms/compare/v0.56.2...v0.56.3) (2026-11-30)
 
 
