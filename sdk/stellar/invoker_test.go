@@ -3,6 +3,7 @@ package stellar
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -766,6 +767,103 @@ func TestSimulateContract_RestoresArchivedEntries(t *testing.T) {
 	require.True(t, restored)
 	require.NotNil(t, rv)
 	require.EqualValues(t, 1, *rv.U32)
+}
+
+func TestSubmit_ConcurrentWritesSerializeSequence(t *testing.T) {
+	t.Parallel()
+	rpc := mocks.NewRpcClient(t)
+	invoker, signer := newTestInvoker(t, rpc)
+
+	// On-chain sequence model: GetLedgerEntries returns the current sequence;
+	// a confirmed transaction (GetTransaction SUCCESS) consumes one.
+	var mu sync.Mutex
+	seq := xdr.SequenceNumber(100)
+	var seqs []int64
+	metaB64 := buildSuccessMeta(t, nil)
+
+	rpc.On("GetLedgerEntries", mock.Anything, mock.Anything).
+		Return(func(context.Context, protocolrpc.GetLedgerEntriesRequest) (protocolrpc.GetLedgerEntriesResponse, error) {
+			entry := xdr.LedgerEntryData{
+				Type: xdr.LedgerEntryTypeAccount,
+				Account: &xdr.AccountEntry{
+					AccountId: xdr.MustAddress(signer.Address()),
+					SeqNum:    seq,
+					Balance:   100000000,
+				},
+			}
+			b64, err := xdr.MarshalBase64(&entry)
+			if err != nil {
+				return protocolrpc.GetLedgerEntriesResponse{}, err
+			}
+			return protocolrpc.GetLedgerEntriesResponse{
+				Entries: []protocolrpc.LedgerEntryResult{{DataXDR: b64}},
+			}, nil
+		})
+
+	// The first simulation reports archived entries, so one writer goes
+	// through a restore before its invoke; the rest submit directly.
+	op, err := invoker.invokeOperation(validContractStrkey(t), "test_fn", nil)
+	require.NoError(t, err)
+	restorePreamble := restorePreambleFor(t, 100_000)
+	rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.SimulateTransactionResponse{RestorePreamble: &restorePreamble}, nil).Once()
+	rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
+		Return(buildSimResponse(t, op), nil)
+
+	rpc.On("SendTransaction", mock.Anything, mock.Anything).
+		Return(func(_ context.Context, req protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
+			env, ok := decodeTxEnvelope(req.Transaction)
+			if !ok || env.V1 == nil {
+				return protocolrpc.SendTransactionResponse{}, fmt.Errorf("bad tx")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			seqs = append(seqs, int64(env.V1.Tx.SeqNum))
+			return protocolrpc.SendTransactionResponse{Status: "PENDING"}, nil
+		})
+
+	rpc.On("GetTransaction", mock.Anything, mock.Anything).
+		Return(func(context.Context, protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			seq++ // ledger inclusion consumes the sequence
+			return protocolrpc.GetTransactionResponse{
+				TransactionDetails: protocolrpc.TransactionDetails{
+					Status:        "SUCCESS",
+					ResultMetaXDR: metaB64,
+				},
+			}, nil
+		})
+
+	const writers = 3
+	errCh := make(chan error, writers)
+	for range writers {
+		go func() {
+			op, err := invoker.invokeOperation(validContractStrkey(t), "test_fn", nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := invoker.submit(t.Context(), op); err != nil {
+				errCh <- err
+				return
+			}
+			errCh <- nil
+		}()
+	}
+	for range writers {
+		require.NoError(t, <-errCh)
+	}
+
+	// One restore + three invokes; every submitted sequence must be unique.
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, seqs, writers+1)
+	unique := make(map[int64]struct{}, len(seqs))
+	for _, s := range seqs {
+		unique[s] = struct{}{}
+	}
+	require.Len(t, unique, writers+1)
 }
 
 func TestSendTransaction_NonPendingStatus(t *testing.T) {

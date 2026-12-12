@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	chainselectors "github.com/smartcontractkit/chain-selectors"
@@ -74,6 +75,12 @@ type rpcInvoker struct {
 	client            RpcClient
 	signer            bindings.Signer
 	networkPassphrase string
+
+	// submitMu serializes every write's full lifecycle — sequence fetch
+	// through confirmation — so concurrent callers sharing the signer can
+	// never build envelopes with the same sequence. Read-only simulations
+	// and ledger reads do not take it.
+	submitMu sync.Mutex
 }
 
 var _ bindings.Invoker = (*rpcInvoker)(nil)
@@ -102,7 +109,10 @@ func (i *rpcInvoker) SimulateContract(ctx context.Context, contractID, functionN
 	}
 	if result.RestorePreamble != nil {
 		// Archived entries block even read-backs; restore them (rent paid by
-		// the signer) and re-simulate.
+		// the signer) and re-simulate. The restore is a write, so it takes
+		// the same submission lock as every other write.
+		i.submitMu.Lock()
+		defer i.submitMu.Unlock()
 		if err := i.restoreFootprint(ctx, *result.RestorePreamble); err != nil {
 			return nil, err
 		}
@@ -235,6 +245,11 @@ func (i *rpcInvoker) newTransaction(account *txnbuild.SimpleAccount, op txnbuild
 }
 
 func (i *rpcInvoker) submit(ctx context.Context, op *txnbuild.InvokeHostFunction) (*xdr.TransactionMeta, error) {
+	// Hold the write lock from the first sequence fetch through confirmation
+	// so siblings sharing the signer cannot collide on the account sequence.
+	i.submitMu.Lock()
+	defer i.submitMu.Unlock()
+
 	simulation, err := i.simulateTransaction(ctx, op)
 	if err != nil {
 		return nil, err
@@ -367,6 +382,7 @@ func (i *rpcInvoker) signSubmitAndWait(ctx context.Context, tx *txnbuild.Transac
 // restoreFootprint submits a RestoreFootprint transaction from the
 // simulation's preamble, which lists every archived entry in the footprint.
 // The restore must land before the original transaction retries.
+// Callers must hold submitMu (write paths serialize on it).
 // Mirrors chainlink-stellar/deployment/deployer.go restoreFootprint.
 func (i *rpcInvoker) restoreFootprint(ctx context.Context, preamble protocolrpc.RestorePreamble) error {
 	account, err := i.sourceAccount(ctx)
