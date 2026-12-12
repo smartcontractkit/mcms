@@ -638,6 +638,7 @@ func decodeTxEnvelope(txB64 string) (xdr.TransactionEnvelope, bool) {
 	if err := xdr.SafeUnmarshalBase64(txB64, &env); err != nil {
 		return env, false
 	}
+
 	return env, true
 }
 
@@ -649,6 +650,7 @@ func restorePreambleFor(t *testing.T, resourceFee xdr.Int64) protocolrpc.Restore
 		Resources:   xdr.SorobanResources{Footprint: xdr.LedgerFootprint{}},
 		ResourceFee: resourceFee,
 	}
+
 	return protocolrpc.RestorePreamble{
 		TransactionDataXDR: marshalB64(t, &data),
 		MinResourceFee:     50_000,
@@ -678,6 +680,7 @@ func TestSubmit_RestoresArchivedEntries(t *testing.T) {
 			if env.V1.Tx.Ext.SorobanData != nil {
 				restoreFee = env.V1.Tx.Ext.SorobanData.ResourceFee
 			}
+
 			return true
 		})).
 		Return(protocolrpc.SendTransactionResponse{Hash: "1111", Status: "PENDING"}, nil).Once()
@@ -795,6 +798,7 @@ func TestSubmit_ConcurrentWritesSerializeSequence(t *testing.T) {
 			if err != nil {
 				return protocolrpc.GetLedgerEntriesResponse{}, err
 			}
+
 			return protocolrpc.GetLedgerEntriesResponse{
 				Entries: []protocolrpc.LedgerEntryResult{{DataXDR: b64}},
 			}, nil
@@ -820,6 +824,7 @@ func TestSubmit_ConcurrentWritesSerializeSequence(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			seqs = append(seqs, int64(env.V1.Tx.SeqNum))
+
 			return protocolrpc.SendTransactionResponse{Status: "PENDING"}, nil
 		})
 
@@ -828,6 +833,7 @@ func TestSubmit_ConcurrentWritesSerializeSequence(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			seq++ // ledger inclusion consumes the sequence
+
 			return protocolrpc.GetTransactionResponse{
 				TransactionDetails: protocolrpc.TransactionDetails{
 					Status:        "SUCCESS",

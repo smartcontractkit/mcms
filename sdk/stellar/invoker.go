@@ -429,6 +429,7 @@ func resourceFeeBump(minResourceFee int64) int64 {
 	if bump < minFeeBuffer {
 		return minFeeBuffer
 	}
+
 	return bump
 }
 
@@ -441,6 +442,7 @@ func feeBumpExtra(minFee int64, factor float64) int64 {
 	if math.IsNaN(x) || math.IsInf(x, 0) {
 		return 0
 	}
+
 	return int64(math.Ceil(x))
 }
 
