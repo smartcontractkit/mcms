@@ -113,7 +113,7 @@ func (i *rpcInvoker) SimulateContract(ctx context.Context, contractID, functionN
 		// the same submission lock as every other write.
 		i.submitMu.Lock()
 		defer i.submitMu.Unlock()
-		if err := i.restoreFootprint(ctx, *result.RestorePreamble); err != nil {
+		if err = i.restoreFootprint(ctx, *result.RestorePreamble); err != nil {
 			return nil, err
 		}
 		result, err = i.simulateCall(ctx, op)
@@ -157,6 +157,7 @@ func (i *rpcInvoker) simulateCall(ctx context.Context, op txnbuild.Operation) (p
 	if result.Error != "" {
 		return protocolrpc.SimulateTransactionResponse{}, fmt.Errorf("simulate Stellar contract call: %s", result.Error)
 	}
+
 	return result, nil
 }
 
@@ -257,7 +258,7 @@ func (i *rpcInvoker) submit(ctx context.Context, op *txnbuild.InvokeHostFunction
 	if simulation.RestorePreamble != nil {
 		// The preamble lists every archived entry in the footprint; restore
 		// them (rent paid by the signer) before submitting the invoke.
-		if err := i.restoreFootprint(ctx, *simulation.RestorePreamble); err != nil {
+		if err = i.restoreFootprint(ctx, *simulation.RestorePreamble); err != nil {
 			return nil, err
 		}
 		simulation, err = i.simulateTransaction(ctx, op)
@@ -297,6 +298,7 @@ func (i *rpcInvoker) submit(ctx context.Context, op *txnbuild.InvokeHostFunction
 	if err != nil {
 		return nil, fmt.Errorf("assemble Stellar transaction: %w", err)
 	}
+
 	return i.signSubmitAndWait(ctx, tx)
 }
 
@@ -325,6 +327,7 @@ func (i *rpcInvoker) simulateTransaction(ctx context.Context, op txnbuild.Operat
 			DiagnosticEventsXDR: simulation.EventsXDR,
 		}
 	}
+
 	return simulation, nil
 }
 
@@ -391,7 +394,7 @@ func (i *rpcInvoker) restoreFootprint(ctx context.Context, preamble protocolrpc.
 	}
 
 	var sorobanData xdr.SorobanTransactionData
-	if err := xdr.SafeUnmarshalBase64(preamble.TransactionDataXDR, &sorobanData); err != nil {
+	if err = xdr.SafeUnmarshalBase64(preamble.TransactionDataXDR, &sorobanData); err != nil {
 		return fmt.Errorf("decode restore preamble Soroban data: %w", err)
 	}
 

@@ -802,7 +802,8 @@ func TestSubmit_ConcurrentWritesSerializeSequence(t *testing.T) {
 
 	// The first simulation reports archived entries, so one writer goes
 	// through a restore before its invoke; the rest submit directly.
-	op, err := invoker.invokeOperation(validContractStrkey(t), "test_fn", nil)
+	contractID := validContractStrkey(t)
+	op, err := invoker.invokeOperation(contractID, "test_fn", nil)
 	require.NoError(t, err)
 	restorePreamble := restorePreambleFor(t, 100_000)
 	rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
@@ -839,7 +840,8 @@ func TestSubmit_ConcurrentWritesSerializeSequence(t *testing.T) {
 	errCh := make(chan error, writers)
 	for range writers {
 		go func() {
-			op, err := invoker.invokeOperation(validContractStrkey(t), "test_fn", nil)
+			// Keep require-based helpers out of goroutines (go-require).
+			op, err := invoker.invokeOperation(contractID, "test_fn", nil)
 			if err != nil {
 				errCh <- err
 				return
