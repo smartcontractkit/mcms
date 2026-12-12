@@ -3,6 +3,8 @@ package stellar
 import (
 	"context"
 	"fmt"
+	"math"
+	"sync"
 	"time"
 
 	chainselectors "github.com/smartcontractkit/chain-selectors"
@@ -23,6 +25,12 @@ const (
 	// Stellar transaction status strings.
 	txStatusPending = "PENDING"
 	txStatusSuccess = "SUCCESS"
+
+	// Restore-footprint resource-fee bump: feeBumpFactor percentage of the
+	// preamble's MinResourceFee, floored at minFeeBuffer stroops (parity with
+	// chainlink-stellar/deployment/deployer.go).
+	feeBumpFactor = 1.25
+	minFeeBuffer  = int64(10_000)
 )
 
 type SimulationError struct {
@@ -67,6 +75,12 @@ type rpcInvoker struct {
 	client            RpcClient
 	signer            bindings.Signer
 	networkPassphrase string
+
+	// submitMu serializes every write's full lifecycle — sequence fetch
+	// through confirmation — so concurrent callers sharing the signer can
+	// never build envelopes with the same sequence. Read-only simulations
+	// and ledger reads do not take it.
+	submitMu sync.Mutex
 }
 
 var _ bindings.Invoker = (*rpcInvoker)(nil)
@@ -89,27 +103,26 @@ func (i *rpcInvoker) SimulateContract(ctx context.Context, contractID, functionN
 	if err != nil {
 		return nil, err
 	}
-	account, err := i.sourceAccount(ctx)
+	result, err := i.simulateCall(ctx, op)
 	if err != nil {
 		return nil, err
-	}
-	tx, err := i.newTransaction(account, op, txnbuild.MinBaseFee)
-	if err != nil {
-		return nil, err
-	}
-	xdrTx, err := tx.Base64()
-	if err != nil {
-		return nil, fmt.Errorf("encode simulation transaction: %w", err)
-	}
-	result, err := i.client.SimulateTransaction(ctx, protocolrpc.SimulateTransactionRequest{Transaction: xdrTx})
-	if err != nil {
-		return nil, fmt.Errorf("simulate Stellar contract call: %w", err)
-	}
-	if result.Error != "" {
-		return nil, fmt.Errorf("simulate Stellar contract call: %s", result.Error)
 	}
 	if result.RestorePreamble != nil {
-		return nil, fmt.Errorf("simulate Stellar contract call requires ledger restore")
+		// Archived entries block even read-backs; restore them (rent paid by
+		// the signer) and re-simulate. The restore is a write, so it takes
+		// the same submission lock as every other write.
+		i.submitMu.Lock()
+		defer i.submitMu.Unlock()
+		if err = i.restoreFootprint(ctx, *result.RestorePreamble); err != nil {
+			return nil, err
+		}
+		result, err = i.simulateCall(ctx, op)
+		if err != nil {
+			return nil, err
+		}
+		if result.RestorePreamble != nil {
+			return nil, fmt.Errorf("unexpected second RestorePreamble after restore")
+		}
 	}
 	if len(result.Results) == 0 || result.Results[0].ReturnValueXDR == nil || *result.Results[0].ReturnValueXDR == "" {
 		return nil, errStellarVoidReturn
@@ -120,6 +133,32 @@ func (i *rpcInvoker) SimulateContract(ctx context.Context, contractID, functionN
 	}
 
 	return &value, nil
+}
+
+// simulateCall builds a bare transaction around op and simulates it, wrapping
+// errors as a contract-call simulation.
+func (i *rpcInvoker) simulateCall(ctx context.Context, op txnbuild.Operation) (protocolrpc.SimulateTransactionResponse, error) {
+	account, err := i.sourceAccount(ctx)
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, err
+	}
+	tx, err := i.newTransaction(account, op, txnbuild.MinBaseFee)
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, err
+	}
+	xdrTx, err := tx.Base64()
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, fmt.Errorf("encode simulation transaction: %w", err)
+	}
+	result, err := i.client.SimulateTransaction(ctx, protocolrpc.SimulateTransactionRequest{Transaction: xdrTx})
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, fmt.Errorf("simulate Stellar contract call: %w", err)
+	}
+	if result.Error != "" {
+		return protocolrpc.SimulateTransactionResponse{}, fmt.Errorf("simulate Stellar contract call: %s", result.Error)
+	}
+
+	return result, nil
 }
 
 func (i *rpcInvoker) GetEvents(ctx context.Context, contractID string, startLedger uint32, topics []string) ([]protocolrpc.EventInfo, error) {
@@ -207,31 +246,30 @@ func (i *rpcInvoker) newTransaction(account *txnbuild.SimpleAccount, op txnbuild
 }
 
 func (i *rpcInvoker) submit(ctx context.Context, op *txnbuild.InvokeHostFunction) (*xdr.TransactionMeta, error) {
-	account, err := i.sourceAccount(ctx)
+	// Hold the write lock from the first sequence fetch through confirmation
+	// so siblings sharing the signer cannot collide on the account sequence.
+	i.submitMu.Lock()
+	defer i.submitMu.Unlock()
+
+	simulation, err := i.simulateTransaction(ctx, op)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := i.newTransaction(account, op, txnbuild.MinBaseFee)
-	if err != nil {
-		return nil, fmt.Errorf("build Stellar transaction: %w", err)
-	}
-	txXDR, err := tx.Base64()
-	if err != nil {
-		return nil, fmt.Errorf("encode Stellar transaction: %w", err)
-	}
-	simulation, err := i.client.SimulateTransaction(ctx, protocolrpc.SimulateTransactionRequest{Transaction: txXDR})
-	if err != nil {
-		return nil, fmt.Errorf("simulate Stellar transaction: %w", err)
-	}
-	if simulation.Error != "" {
-		return nil, &SimulationError{
-			Message:             simulation.Error,
-			DiagnosticEventsXDR: simulation.EventsXDR,
-		}
-	}
-
 	if simulation.RestorePreamble != nil {
-		return nil, fmt.Errorf("submit Stellar transaction requires ledger restore")
+		// The preamble lists every archived entry in the footprint; restore
+		// them (rent paid by the signer) before submitting the invoke.
+		if err = i.restoreFootprint(ctx, *simulation.RestorePreamble); err != nil {
+			return nil, err
+		}
+		simulation, err = i.simulateTransaction(ctx, op)
+		if err != nil {
+			return nil, err
+		}
+		if simulation.RestorePreamble != nil {
+			// The RPC lists every archived entry in one preamble; a second
+			// after a restore means an RPC inconsistency.
+			return nil, fmt.Errorf("unexpected second RestorePreamble after restore")
+		}
 	}
 	if simulation.TransactionDataXDR != "" {
 		var sorobanData xdr.SorobanTransactionData
@@ -252,14 +290,49 @@ func (i *rpcInvoker) submit(ctx context.Context, op *txnbuild.InvokeHostFunction
 	if fee < txnbuild.MinBaseFee {
 		fee = txnbuild.MinBaseFee
 	}
-	account, err = i.sourceAccount(ctx)
+	account, err := i.sourceAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tx, err = i.newTransaction(account, op, fee)
+	tx, err := i.newTransaction(account, op, fee)
 	if err != nil {
 		return nil, fmt.Errorf("assemble Stellar transaction: %w", err)
 	}
+
+	return i.signSubmitAndWait(ctx, tx)
+}
+
+// simulateTransaction builds a bare transaction around op and simulates it,
+// wrapping errors as a transaction simulation.
+func (i *rpcInvoker) simulateTransaction(ctx context.Context, op txnbuild.Operation) (protocolrpc.SimulateTransactionResponse, error) {
+	account, err := i.sourceAccount(ctx)
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, err
+	}
+	tx, err := i.newTransaction(account, op, txnbuild.MinBaseFee)
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, fmt.Errorf("build Stellar transaction: %w", err)
+	}
+	txXDR, err := tx.Base64()
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, fmt.Errorf("encode Stellar transaction: %w", err)
+	}
+	simulation, err := i.client.SimulateTransaction(ctx, protocolrpc.SimulateTransactionRequest{Transaction: txXDR})
+	if err != nil {
+		return protocolrpc.SimulateTransactionResponse{}, fmt.Errorf("simulate Stellar transaction: %w", err)
+	}
+	if simulation.Error != "" {
+		return protocolrpc.SimulateTransactionResponse{}, &SimulationError{
+			Message:             simulation.Error,
+			DiagnosticEventsXDR: simulation.EventsXDR,
+		}
+	}
+
+	return simulation, nil
+}
+
+// signSubmitAndWait signs tx, submits it, and polls until it confirms.
+func (i *rpcInvoker) signSubmitAndWait(ctx context.Context, tx *txnbuild.Transaction) (*xdr.TransactionMeta, error) {
 	hash, err := network.HashTransactionInEnvelope(tx.ToXDR(), i.networkPassphrase)
 	if err != nil {
 		return nil, fmt.Errorf("hash Stellar transaction: %w", err)
@@ -307,6 +380,70 @@ func (i *rpcInvoker) submit(ctx context.Context, op *txnbuild.InvokeHostFunction
 	}
 
 	return nil, fmt.Errorf("stellar transaction timed out: %s", submitted.Hash)
+}
+
+// restoreFootprint submits a RestoreFootprint transaction from the
+// simulation's preamble, which lists every archived entry in the footprint.
+// The restore must land before the original transaction retries.
+// Callers must hold submitMu (write paths serialize on it).
+// Mirrors chainlink-stellar/deployment/deployer.go restoreFootprint.
+func (i *rpcInvoker) restoreFootprint(ctx context.Context, preamble protocolrpc.RestorePreamble) error {
+	account, err := i.sourceAccount(ctx)
+	if err != nil {
+		return fmt.Errorf("get Stellar account for restore: %w", err)
+	}
+
+	var sorobanData xdr.SorobanTransactionData
+	if err = xdr.SafeUnmarshalBase64(preamble.TransactionDataXDR, &sorobanData); err != nil {
+		return fmt.Errorf("decode restore preamble Soroban data: %w", err)
+	}
+
+	// The resource fee (with its bump) is paid once via
+	// SorobanData.ResourceFee; BaseFee stays at the inclusion minimum.
+	sorobanData.ResourceFee += xdr.Int64(resourceFeeBump(preamble.MinResourceFee))
+
+	restoreOp := &txnbuild.RestoreFootprint{
+		SourceAccount: i.signer.Address(),
+		Ext: xdr.TransactionExt{
+			V:           1,
+			SorobanData: &sorobanData,
+		},
+	}
+
+	tx, err := i.newTransaction(account, restoreOp, txnbuild.MinBaseFee)
+	if err != nil {
+		return fmt.Errorf("build Stellar restore transaction: %w", err)
+	}
+
+	if _, err := i.signSubmitAndWait(ctx, tx); err != nil {
+		return fmt.Errorf("restore archived ledger entries: %w", err)
+	}
+
+	return nil
+}
+
+// resourceFeeBump returns the stroops added on top of a simulated resource
+// fee: the feeBumpFactor percentage, floored at minFeeBuffer.
+func resourceFeeBump(minResourceFee int64) int64 {
+	bump := feeBumpExtra(minResourceFee, feeBumpFactor)
+	if bump < minFeeBuffer {
+		return minFeeBuffer
+	}
+
+	return bump
+}
+
+// feeBumpExtra returns stroops to add on top of minFee for a fee bump factor (>= 1).
+func feeBumpExtra(minFee int64, factor float64) int64 {
+	if minFee <= 0 {
+		return 0
+	}
+	x := float64(minFee) * (factor - 1.0)
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return 0
+	}
+
+	return int64(math.Ceil(x))
 }
 
 var errStellarVoidReturn = fmt.Errorf("stellar void return")
