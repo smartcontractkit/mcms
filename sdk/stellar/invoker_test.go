@@ -631,16 +631,141 @@ func TestInvokeOperation_StrkeyDecodeRoundtrip(t *testing.T) {
 	require.Equal(t, xdr.ContractId(contractID), addrBytes)
 }
 
-func TestSubmit_RejectsRestorePreamble(t *testing.T) {
+// decodeTxEnvelope decodes a base64 transaction envelope, reporting success.
+func decodeTxEnvelope(txB64 string) (xdr.TransactionEnvelope, bool) {
+	var env xdr.TransactionEnvelope
+	if err := xdr.SafeUnmarshalBase64(txB64, &env); err != nil {
+		return env, false
+	}
+	return env, true
+}
+
+// restorePreambleFor builds a restore preamble whose Soroban data carries the
+// given resource fee.
+func restorePreambleFor(t *testing.T, resourceFee xdr.Int64) protocolrpc.RestorePreamble {
+	t.Helper()
+	data := xdr.SorobanTransactionData{
+		Resources:   xdr.SorobanResources{Footprint: xdr.LedgerFootprint{}},
+		ResourceFee: resourceFee,
+	}
+	return protocolrpc.RestorePreamble{
+		TransactionDataXDR: marshalB64(t, &data),
+		MinResourceFee:     50_000,
+	}
+}
+
+func TestSubmit_RestoresArchivedEntries(t *testing.T) {
 	t.Parallel()
 	f := setupSubmitTest(t)
 
-	restorePreamble := protocolrpc.RestorePreamble{MinResourceFee: 50000}
+	restorePreamble := restorePreambleFor(t, 100_000)
+	f.rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.SimulateTransactionResponse{RestorePreamble: &restorePreamble}, nil).Once()
+	f.rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
+		Return(buildSimResponse(t, f.op), nil).Once()
+
+	var restoreFee xdr.Int64
+	f.rpc.On("SendTransaction", mock.Anything,
+		mock.MatchedBy(func(req protocolrpc.SendTransactionRequest) bool {
+			env, ok := decodeTxEnvelope(req.Transaction)
+			if !ok || env.V1 == nil || len(env.V1.Tx.Operations) != 1 {
+				return false
+			}
+			if env.V1.Tx.Operations[0].Body.Type != xdr.OperationTypeRestoreFootprint {
+				return false
+			}
+			if env.V1.Tx.Ext.SorobanData != nil {
+				restoreFee = env.V1.Tx.Ext.SorobanData.ResourceFee
+			}
+			return true
+		})).
+		Return(protocolrpc.SendTransactionResponse{Hash: "1111", Status: "PENDING"}, nil).Once()
+
+	f.rpc.On("SendTransaction", mock.Anything,
+		mock.MatchedBy(func(req protocolrpc.SendTransactionRequest) bool {
+			env, ok := decodeTxEnvelope(req.Transaction)
+			return ok && env.V1 != nil && len(env.V1.Tx.Operations) == 1 &&
+				env.V1.Tx.Operations[0].Body.Type == xdr.OperationTypeInvokeHostFunction
+		})).
+		Return(protocolrpc.SendTransactionResponse{Hash: "2222", Status: "PENDING"}, nil).Once()
+
+	f.rpc.On("GetTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.GetTransactionResponse{
+			TransactionDetails: protocolrpc.TransactionDetails{
+				Status:        "SUCCESS",
+				ResultMetaXDR: buildSuccessMeta(t, nil),
+			},
+		}, nil)
+
+	meta, err := f.invoker.submit(t.Context(), f.op)
+	require.NoError(t, err)
+	require.Equal(t, int32(3), meta.V)
+
+	// Resource fee = preamble's 100k + 25% of the 50k minimum (deployer parity).
+	require.Equal(t, xdr.Int64(112_500), restoreFee)
+}
+
+func TestSubmit_SecondRestorePreambleFails(t *testing.T) {
+	t.Parallel()
+	f := setupSubmitTest(t)
+
+	restorePreamble := restorePreambleFor(t, 100_000)
 	f.rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
 		Return(protocolrpc.SimulateTransactionResponse{RestorePreamble: &restorePreamble}, nil)
 
+	f.rpc.On("SendTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.SendTransactionResponse{Hash: "1111", Status: "PENDING"}, nil)
+	f.rpc.On("GetTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.GetTransactionResponse{
+			TransactionDetails: protocolrpc.TransactionDetails{
+				Status:        "SUCCESS",
+				ResultMetaXDR: buildSuccessMeta(t, nil),
+			},
+		}, nil)
+
 	_, err := f.invoker.submit(t.Context(), f.op)
-	require.ErrorContains(t, err, "ledger restore")
+	require.ErrorContains(t, err, "unexpected second RestorePreamble")
+}
+
+func TestSimulateContract_RestoresArchivedEntries(t *testing.T) {
+	t.Parallel()
+	rpc := mocks.NewRpcClient(t)
+	invoker, signer := newTestInvoker(t, rpc)
+
+	rpc.On("GetLedgerEntries", mock.Anything, mock.Anything).
+		Return(protocolrpc.GetLedgerEntriesResponse{
+			Entries: []protocolrpc.LedgerEntryResult{{DataXDR: ledgerEntryB64(t, signer, 5)}},
+		}, nil)
+
+	restorePreamble := restorePreambleFor(t, 100_000)
+	u32Val := xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: new(xdr.Uint32)}
+	*u32Val.U32 = 1
+	rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.SimulateTransactionResponse{RestorePreamble: &restorePreamble}, nil).Once()
+	rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.SimulateTransactionResponse{
+			Results: []protocolrpc.SimulateHostFunctionResult{{
+				ReturnValueXDR: new(marshalB64(t, &u32Val)),
+			}},
+		}, nil).Once()
+
+	var restored bool
+	rpc.On("SendTransaction", mock.Anything, mock.Anything).
+		Run(func(mock.Arguments) { restored = true }).
+		Return(protocolrpc.SendTransactionResponse{Hash: "1111", Status: "PENDING"}, nil).Once()
+	rpc.On("GetTransaction", mock.Anything, mock.Anything).
+		Return(protocolrpc.GetTransactionResponse{
+			TransactionDetails: protocolrpc.TransactionDetails{
+				Status:        "SUCCESS",
+				ResultMetaXDR: buildSuccessMeta(t, nil),
+			},
+		}, nil)
+
+	rv, err := invoker.SimulateContract(t.Context(), validContractStrkey(t), "read_count", nil)
+	require.NoError(t, err)
+	require.True(t, restored)
+	require.NotNil(t, rv)
+	require.EqualValues(t, 1, *rv.U32)
 }
 
 func TestSendTransaction_NonPendingStatus(t *testing.T) {
