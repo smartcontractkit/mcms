@@ -349,7 +349,8 @@ func (i *rpcInvoker) simulateTransaction(ctx context.Context, op txnbuild.Operat
 // signSubmitAndWait signs tx, submits it, and polls until it confirms. The
 // confirmation polls run detached from ctx: an accepted envelope can still
 // land and consume its sequence, so caller cancellation must not end the
-// wait early.
+// wait early. The detached polls carry the transaction window as their own
+// deadline, so a stalled RPC cannot hold the write lock past it.
 func (i *rpcInvoker) signSubmitAndWait(ctx context.Context, tx *txnbuild.Transaction) (*xdr.TransactionMeta, error) {
 	hash, err := network.HashTransactionInEnvelope(tx.ToXDR(), i.networkPassphrase)
 	if err != nil {
@@ -374,8 +375,11 @@ func (i *rpcInvoker) signSubmitAndWait(ctx context.Context, tx *txnbuild.Transac
 	if submitted.Status != txStatusPending && submitted.Status != "DUPLICATE" {
 		return nil, fmt.Errorf("submit Stellar transaction: status %s", submitted.Status)
 	}
-	waitCtx := context.WithoutCancel(ctx)
 	deadline := time.Now().Add(defaultTransactionWindow)
+	// WithoutCancel strips the caller's deadline too: give the detached
+	// polls the transaction window as their own bound.
+	waitCtx, cancelWait := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancelWait()
 	for time.Now().Before(deadline) {
 		result, err := i.client.GetTransaction(waitCtx, protocolrpc.GetTransactionRequest{Hash: submitted.Hash})
 		if err == nil {
@@ -611,6 +615,11 @@ func (i *rpcInvoker) extendDataTTLs(ctx context.Context, keys []xdr.LedgerKey, e
 	// SorobanData.ResourceFee; BaseFee stays at the inclusion minimum.
 	sorobanData.ResourceFee += xdr.Int64(resourceFeeBump(simulation.MinResourceFee))
 
+	// newTransaction mutates the supplied account (IncrementSequenceNum) and
+	// the draft was only simulated, so fetch a fresh sequence for the real tx.
+	if account, err = i.sourceAccount(ctx); err != nil {
+		return err
+	}
 	tx, err := i.newTransaction(account, &txnbuild.ExtendFootprintTtl{
 		ExtendTo:      extendTo,
 		SourceAccount: i.signer.Address(),

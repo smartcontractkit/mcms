@@ -1097,8 +1097,9 @@ func buildExtendSimResponse(t *testing.T, keys []xdr.LedgerKey, minFee int64) pr
 }
 
 // extendCapture returns a Run hook recording the ExtendTo value, resource
-// fee, and read-only footprint of a submitted extend transaction.
-func extendCapture(extendTo *xdr.Uint32, fee *xdr.Int64, readOnly *[]xdr.LedgerKey) func(mock.Arguments) {
+// fee, read-only footprint, and account sequence of a submitted extend
+// transaction.
+func extendCapture(extendTo *xdr.Uint32, fee *xdr.Int64, readOnly *[]xdr.LedgerKey, seqNum *int64) func(mock.Arguments) {
 	return func(args mock.Arguments) {
 		req := args.Get(1).(protocolrpc.SendTransactionRequest)
 		env, ok := decodeTxEnvelope(req.Transaction)
@@ -1108,6 +1109,7 @@ func extendCapture(extendTo *xdr.Uint32, fee *xdr.Int64, readOnly *[]xdr.LedgerK
 		if et, isExtend := env.V1.Tx.Operations[0].Body.GetExtendFootprintTtlOp(); isExtend {
 			*extendTo = et.ExtendTo
 		}
+		*seqNum = int64(env.V1.Tx.SeqNum)
 		if data := env.V1.Tx.Ext.SorobanData; data != nil {
 			*fee = data.ResourceFee
 			*readOnly = data.Resources.Footprint.ReadOnly
@@ -1138,8 +1140,9 @@ func TestSubmit_ExtendsDataEntriesBelowHalf(t *testing.T) {
 	var extendTo xdr.Uint32
 	var extendFee xdr.Int64
 	var extendFootprint []xdr.LedgerKey
+	var extendSeq int64
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
-		Run(extendCapture(&extendTo, &extendFee, &extendFootprint)).
+		Run(extendCapture(&extendTo, &extendFee, &extendFootprint, &extendSeq)).
 		Return(protocolrpc.SendTransactionResponse{Hash: "e1", Status: "PENDING"}, nil).Once()
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeInvokeHostFunction))).
 		Return(protocolrpc.SendTransactionResponse{Hash: "m1", Status: "PENDING"}, nil).Once()
@@ -1156,10 +1159,12 @@ func TestSubmit_ExtendsDataEntriesBelowHalf(t *testing.T) {
 	require.Equal(t, int32(3), meta.V)
 
 	// Only the data entry is extended (instance and code are the deployer's
-	// job), to 999 with fee = 50k + 25% bump.
+	// job), to 999 with fee = 50k + 25% bump, on the on-chain sequence + 1
+	// (the mock account sits at 10; the draft build must not consume it).
 	require.Equal(t, []xdr.LedgerKey{fpKey}, extendFootprint)
 	require.Equal(t, xdr.Uint32(999), extendTo)
 	require.Equal(t, xdr.Int64(62_500), extendFee)
+	require.Equal(t, int64(11), extendSeq)
 }
 
 func TestSubmit_NoExtensionWhenDataTTLsHealthy(t *testing.T) {
@@ -1223,10 +1228,11 @@ func TestSubmit_RestoreThenExtendsDataEntries(t *testing.T) {
 
 	var extendTo xdr.Uint32
 	var extendFootprint []xdr.LedgerKey
+	var extendSeq int64
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeRestoreFootprint))).
 		Return(protocolrpc.SendTransactionResponse{Hash: "r1", Status: "PENDING"}, nil).Once()
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
-		Run(extendCapture(&extendTo, new(xdr.Int64), &extendFootprint)).
+		Run(extendCapture(&extendTo, new(xdr.Int64), &extendFootprint, &extendSeq)).
 		Return(protocolrpc.SendTransactionResponse{Hash: "e1", Status: "PENDING"}, nil).Once()
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeInvokeHostFunction))).
 		Return(protocolrpc.SendTransactionResponse{Hash: "m1", Status: "PENDING"}, nil).Once()
@@ -1243,9 +1249,11 @@ func TestSubmit_RestoreThenExtendsDataEntries(t *testing.T) {
 	require.Equal(t, int32(3), meta.V)
 
 	// Restores top the data entries up to the maximum regardless of the
-	// half threshold; instance and code stay excluded.
+	// half threshold; instance and code stay excluded. The extend carries
+	// the mock account's sequence + 1.
 	require.Equal(t, xdr.Uint32(999), extendTo)
 	require.Equal(t, []xdr.LedgerKey{fpKey}, extendFootprint)
+	require.Equal(t, int64(11), extendSeq)
 }
 
 func TestSimulateContract_ExtendsNearExpiryDataEntries(t *testing.T) {
@@ -1274,8 +1282,9 @@ func TestSimulateContract_ExtendsNearExpiryDataEntries(t *testing.T) {
 
 	var extendTo xdr.Uint32
 	var extendFootprint []xdr.LedgerKey
+	var extendSeq int64
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
-		Run(extendCapture(&extendTo, new(xdr.Int64), &extendFootprint)).
+		Run(extendCapture(&extendTo, new(xdr.Int64), &extendFootprint, &extendSeq)).
 		Return(protocolrpc.SendTransactionResponse{Hash: "e1", Status: "PENDING"}, nil).Once()
 	rpc.On("GetTransaction", mock.Anything, mock.Anything).
 		Return(protocolrpc.GetTransactionResponse{
@@ -1291,6 +1300,7 @@ func TestSimulateContract_ExtendsNearExpiryDataEntries(t *testing.T) {
 	require.EqualValues(t, 1, *rv.U32)
 	require.Equal(t, xdr.Uint32(999), extendTo)
 	require.Equal(t, []xdr.LedgerKey{fpKey}, extendFootprint)
+	require.Equal(t, int64(11), extendSeq)
 }
 
 func TestSubmit_ExtendSkipsEntriesWithoutTTL(t *testing.T) {
