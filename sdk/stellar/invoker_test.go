@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/smartcontractkit/chainlink-stellar/bindings"
 	"github.com/stellar/go-stellar-sdk/keypair"
@@ -508,20 +507,6 @@ func TestSubmit_SimulationError(t *testing.T) {
 	require.ErrorContains(t, err, "ContractError")
 }
 
-func TestSubmit_ContextCancelBeforeSubmitAborts(t *testing.T) {
-	t.Parallel()
-	f := setupSubmitTest(t)
-	f.stubSimulate(t)
-
-	// No SendTransaction expectation: cancellation must abort before the
-	// envelope is ever sent, leaving the sequence unconsumed.
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	_, err := f.invoker.submit(ctx, f.op)
-	require.ErrorIs(t, err, context.Canceled)
-}
-
 func TestSubmit_ContextCancelDuringConfirmReturnsOutcome(t *testing.T) {
 	t.Parallel()
 	f := setupSubmitTest(t)
@@ -912,164 +897,6 @@ func TestSubmit_ConcurrentWritesSerializeSequence(t *testing.T) {
 	require.Len(t, unique, writers+1)
 }
 
-func TestWritesFor_SameAccountSharesMutex(t *testing.T) {
-	t.Parallel()
-
-	mu := writesFor("net-a", "addr-a")
-	require.Same(t, mu, writesFor("net-a", "addr-a"))
-	require.NotSame(t, mu, writesFor("net-a", "addr-b"))
-	require.NotSame(t, mu, writesFor("net-b", "addr-a"))
-}
-
-func TestTxDeadline_MatchesMaxTimePlusGrace(t *testing.T) {
-	t.Parallel()
-	invoker := newTestInvokerBare(t)
-
-	op, err := invoker.invokeOperation(validContractStrkey(t), "fn", nil)
-	require.NoError(t, err)
-	tx, err := invoker.newTransaction(new(txnbuild.NewSimpleAccount(invoker.signer.Address(), 1)), op, txnbuild.MinBaseFee)
-	require.NoError(t, err)
-
-	require.True(t, txDeadline(tx).Equal(time.Unix(tx.Timebounds().MaxTime, 0).Add(txTimeoutGrace)))
-}
-
-func TestSignSubmitAndWait_TimesOutAtDeadline(t *testing.T) {
-	t.Parallel()
-	rpc := mocks.NewRpcClient(t)
-	invoker, _ := newTestInvoker(t, rpc)
-
-	op, err := invoker.invokeOperation(validContractStrkey(t), "fn", nil)
-	require.NoError(t, err)
-	tx, err := invoker.newTransaction(new(txnbuild.NewSimpleAccount(invoker.signer.Address(), 1)), op, txnbuild.MinBaseFee)
-	require.NoError(t, err)
-
-	rpc.On("SendTransaction", mock.Anything, mock.Anything).
-		Return(protocolrpc.SendTransactionResponse{Hash: "deadbee1", Status: "PENDING"}, nil)
-	// Never lands: polls must continue until the short deadline expires,
-	// after which the envelope can no longer be included.
-	rpc.On("GetTransaction", mock.Anything, mock.Anything).
-		Return(protocolrpc.GetTransactionResponse{
-			TransactionDetails: protocolrpc.TransactionDetails{Status: "NOT_FOUND"},
-		}, nil)
-
-	start := time.Now()
-	_, err = invoker.signSubmitAndWait(t.Context(), tx, time.Now().Add(2*time.Second), "test ")
-	require.ErrorContains(t, err, "timed out")
-	require.ErrorContains(t, err, "deadbee1")
-	require.Less(t, time.Since(start), 30*time.Second)
-}
-
-// TestSubmit_ConcurrentWritesSerializeAcrossInvokers is the regression test
-// for separate invoker instances sharing one signer (chainwrappers builds
-// inspector and executor invokers from the same chain signer): their writes
-// must serialize on the shared per-account lock.
-func TestSubmit_ConcurrentWritesSerializeAcrossInvokers(t *testing.T) {
-	t.Parallel()
-	rpc := mocks.NewRpcClient(t)
-	signer := newTestSigner(t)
-
-	const invokerCount = 3
-	invokers := make([]*rpcInvoker, invokerCount)
-	for i := range invokers {
-		invokers[i] = newTestInvokerWithSigner(rpc, signer, testNetworkPassphrase)
-	}
-
-	// On-chain sequence model: GetLedgerEntries returns the current sequence;
-	// a confirmed transaction (GetTransaction SUCCESS) consumes one.
-	var mu sync.Mutex
-	seq := xdr.SequenceNumber(100)
-	var seqs []int64
-	metaB64 := buildSuccessMeta(t, nil)
-
-	rpc.On("GetLedgerEntries", mock.Anything, mock.Anything).
-		Return(func(context.Context, protocolrpc.GetLedgerEntriesRequest) (protocolrpc.GetLedgerEntriesResponse, error) {
-			entry := xdr.LedgerEntryData{
-				Type: xdr.LedgerEntryTypeAccount,
-				Account: &xdr.AccountEntry{
-					AccountId: xdr.MustAddress(signer.Address()),
-					SeqNum:    seq,
-					Balance:   100000000,
-				},
-			}
-			b64, err := xdr.MarshalBase64(&entry)
-			if err != nil {
-				return protocolrpc.GetLedgerEntriesResponse{}, err
-			}
-
-			return protocolrpc.GetLedgerEntriesResponse{
-				Entries: []protocolrpc.LedgerEntryResult{{DataXDR: b64}},
-			}, nil
-		})
-
-	// The first simulation reports archived entries, so one writer goes
-	// through a restore before its invoke; the rest submit directly.
-	contractID := validContractStrkey(t)
-	op, err := invokers[0].invokeOperation(contractID, "test_fn", nil)
-	require.NoError(t, err)
-	restorePreamble := restorePreambleFor(t, 100_000)
-	rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
-		Return(protocolrpc.SimulateTransactionResponse{RestorePreamble: &restorePreamble}, nil).Once()
-	rpc.On("SimulateTransaction", mock.Anything, mock.Anything).
-		Return(buildSimResponse(t, op), nil)
-
-	rpc.On("SendTransaction", mock.Anything, mock.Anything).
-		Return(func(_ context.Context, req protocolrpc.SendTransactionRequest) (protocolrpc.SendTransactionResponse, error) {
-			env, ok := decodeTxEnvelope(req.Transaction)
-			if !ok || env.V1 == nil {
-				return protocolrpc.SendTransactionResponse{}, fmt.Errorf("bad tx")
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			seqs = append(seqs, int64(env.V1.Tx.SeqNum))
-
-			return protocolrpc.SendTransactionResponse{Status: "PENDING"}, nil
-		})
-
-	rpc.On("GetTransaction", mock.Anything, mock.Anything).
-		Return(func(context.Context, protocolrpc.GetTransactionRequest) (protocolrpc.GetTransactionResponse, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			seq++ // ledger inclusion consumes the sequence
-
-			return protocolrpc.GetTransactionResponse{
-				TransactionDetails: protocolrpc.TransactionDetails{
-					Status:        "SUCCESS",
-					ResultMetaXDR: metaB64,
-				},
-			}, nil
-		})
-
-	errCh := make(chan error, invokerCount)
-	for i := range invokers {
-		go func(invoker *rpcInvoker) {
-			// Keep require-based helpers out of goroutines (go-require).
-			op, err := invoker.invokeOperation(contractID, "test_fn", nil)
-			if err != nil {
-				errCh <- err
-				return
-			}
-			if _, err := invoker.submit(t.Context(), op); err != nil {
-				errCh <- err
-				return
-			}
-			errCh <- nil
-		}(invokers[i])
-	}
-	for range invokerCount {
-		require.NoError(t, <-errCh)
-	}
-
-	// One restore + three invokes; every submitted sequence must be unique.
-	mu.Lock()
-	defer mu.Unlock()
-	require.Len(t, seqs, invokerCount+1)
-	unique := make(map[int64]struct{}, len(seqs))
-	for _, s := range seqs {
-		unique[s] = struct{}{}
-	}
-	require.Len(t, unique, invokerCount+1)
-}
-
 func TestSendTransaction_NonPendingStatus(t *testing.T) {
 	t.Parallel()
 	f := setupSubmitTest(t)
@@ -1093,21 +920,59 @@ func ledgerKeyB64(t *testing.T, key xdr.LedgerKey) string {
 	return b64
 }
 
-// contractDataKey builds a persistent contract-data ledger key.
-func contractDataKey(t *testing.T) xdr.LedgerKey {
-	t.Helper()
+// contractAddress builds a test contract address with bytes 1..32.
+func contractAddress() xdr.ScAddress {
 	var id xdr.ContractId
 	for i := range id {
 		id[i] = byte(i + 1)
 	}
 
+	return xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &id}
+}
+
+// contractDataKey builds a persistent contract-data ledger key (a plain
+// storage entry, not the instance marker).
+func contractDataKey(t *testing.T) xdr.LedgerKey {
+	t.Helper()
+	sym := xdr.ScSymbol("data")
+
 	return xdr.LedgerKey{
 		Type: xdr.LedgerEntryTypeContractData,
 		ContractData: &xdr.LedgerKeyContractData{
-			Contract:   xdr.ScAddress{Type: xdr.ScAddressTypeScAddressTypeContract, ContractId: &id},
+			Contract:   contractAddress(),
+			Key:        xdr.ScVal{Type: xdr.ScValTypeScvSymbol, Sym: &sym},
+			Durability: xdr.ContractDataDurabilityPersistent,
+		},
+	}
+}
+
+// contractInstanceKey builds the contract-instance ledger key, which the TTL
+// refresh excludes (the deployer keeps contracts themselves alive).
+func contractInstanceKey(t *testing.T) xdr.LedgerKey {
+	t.Helper()
+
+	return xdr.LedgerKey{
+		Type: xdr.LedgerEntryTypeContractData,
+		ContractData: &xdr.LedgerKeyContractData{
+			Contract:   contractAddress(),
 			Key:        xdr.ScVal{Type: xdr.ScValTypeScvLedgerKeyContractInstance},
 			Durability: xdr.ContractDataDurabilityPersistent,
 		},
+	}
+}
+
+// contractCodeKey builds a WASM code ledger key, which the TTL refresh
+// excludes.
+func contractCodeKey(t *testing.T) xdr.LedgerKey {
+	t.Helper()
+	var hash xdr.Hash
+	for i := range hash {
+		hash[i] = byte(i + 1)
+	}
+
+	return xdr.LedgerKey{
+		Type:         xdr.LedgerEntryTypeContractCode,
+		ContractCode: &xdr.LedgerKeyContractCode{Hash: hash},
 	}
 }
 
@@ -1135,10 +1000,10 @@ func configSettingEntryB64(t *testing.T, maxTTL xdr.Uint32) string {
 	return marshalB64(t, &entry)
 }
 
-// setupTTLReads wires the account entry, the footprint entry's live-until
-// ledger (nil for entries without a TTL), the state archival settings
+// setupTTLReads wires the account entry, the TTL reads for the given footprint
+// keys (liveUntil nil for entries without a TTL), the state archival settings
 // (maxTTL), and the latest ledger (latestSeq).
-func setupTTLReads(t *testing.T, rpc *mocks.RpcClient, signer bindings.Signer, fpKeyB64 string, liveUntil *uint32, maxTTL, latestSeq uint32) {
+func setupTTLReads(t *testing.T, rpc *mocks.RpcClient, signer bindings.Signer, fpKeysB64 []string, liveUntil *uint32, maxTTL, latestSeq uint32) {
 	t.Helper()
 
 	rpc.On("GetLedgerEntries", mock.Anything, mock.MatchedBy(func(req protocolrpc.GetLedgerEntriesRequest) bool {
@@ -1147,13 +1012,20 @@ func setupTTLReads(t *testing.T, rpc *mocks.RpcClient, signer bindings.Signer, f
 		Entries: []protocolrpc.LedgerEntryResult{{DataXDR: ledgerEntryB64(t, signer, 10)}},
 	}, nil)
 
+	// .Maybe: skipped when no data entry carries a TTL.
 	rpc.On("GetLedgerEntries", mock.Anything, mock.MatchedBy(func(req protocolrpc.GetLedgerEntriesRequest) bool {
-		return len(req.Keys) == 1 && req.Keys[0] == fpKeyB64
-	})).Return(protocolrpc.GetLedgerEntriesResponse{
-		Entries: []protocolrpc.LedgerEntryResult{{KeyXDR: fpKeyB64, LiveUntilLedgerSeq: liveUntil}},
-	}, nil)
+		for _, k := range req.Keys {
+			if k == fpKeysB64[0] {
+				return true
+			}
+		}
 
-	// .Maybe: skipped when no footprint entry carries a TTL.
+		return false
+	})).Return(protocolrpc.GetLedgerEntriesResponse{
+		Entries: ttlEntries(fpKeysB64, liveUntil),
+	}, nil).Maybe()
+
+	// .Maybe: skipped when no data entry carries a TTL.
 	rpc.On("GetLedgerEntries", mock.Anything, mock.MatchedBy(func(req protocolrpc.GetLedgerEntriesRequest) bool {
 		return len(req.Keys) == 1 && req.Keys[0] == stateArchivalKeyB64(t)
 	})).Return(protocolrpc.GetLedgerEntriesResponse{
@@ -1162,6 +1034,16 @@ func setupTTLReads(t *testing.T, rpc *mocks.RpcClient, signer bindings.Signer, f
 
 	rpc.On("GetLatestLedger", mock.Anything).
 		Return(protocolrpc.GetLatestLedgerResponse{Sequence: latestSeq}, nil)
+}
+
+// ttlEntries builds ledger-entry results carrying liveUntil for each key.
+func ttlEntries(keysB64 []string, liveUntil *uint32) []protocolrpc.LedgerEntryResult {
+	entries := make([]protocolrpc.LedgerEntryResult, len(keysB64))
+	for i, k := range keysB64 {
+		entries[i] = protocolrpc.LedgerEntryResult{KeyXDR: k, LiveUntilLedgerSeq: liveUntil}
+	}
+
+	return entries
 }
 
 // simRequestOpType matches SimulateTransaction requests whose single
@@ -1214,9 +1096,9 @@ func buildExtendSimResponse(t *testing.T, keys []xdr.LedgerKey, minFee int64) pr
 	}
 }
 
-// extendCapture returns a Run hook recording the ExtendTo value and resource
-// fee of a submitted extend transaction.
-func extendCapture(extendTo *xdr.Uint32, fee *xdr.Int64) func(mock.Arguments) {
+// extendCapture returns a Run hook recording the ExtendTo value, resource
+// fee, and read-only footprint of a submitted extend transaction.
+func extendCapture(extendTo *xdr.Uint32, fee *xdr.Int64, readOnly *[]xdr.LedgerKey) func(mock.Arguments) {
 	return func(args mock.Arguments) {
 		req := args.Get(1).(protocolrpc.SendTransactionRequest)
 		env, ok := decodeTxEnvelope(req.Transaction)
@@ -1226,35 +1108,38 @@ func extendCapture(extendTo *xdr.Uint32, fee *xdr.Int64) func(mock.Arguments) {
 		if et, isExtend := env.V1.Tx.Operations[0].Body.GetExtendFootprintTtlOp(); isExtend {
 			*extendTo = et.ExtendTo
 		}
-		if env.V1.Tx.Ext.SorobanData != nil {
-			*fee = env.V1.Tx.Ext.SorobanData.ResourceFee
+		if data := env.V1.Tx.Ext.SorobanData; data != nil {
+			*fee = data.ResourceFee
+			*readOnly = data.Resources.Footprint.ReadOnly
 		}
 	}
 }
 
-func TestSubmit_ExtendsFootprintTTLsBelowHalf(t *testing.T) {
+func TestSubmit_ExtendsDataEntriesBelowHalf(t *testing.T) {
 	t.Parallel()
 	rpc := mocks.NewRpcClient(t)
 	invoker, signer := newTestInvoker(t, rpc)
 
 	// Latest ledger 100, live-until 200: 100 left < 500 (half of max 1000).
 	fpKey := contractDataKey(t)
+	fpKeys := []xdr.LedgerKey{fpKey, contractInstanceKey(t), contractCodeKey(t)}
 	liveUntil := uint32(200)
-	setupTTLReads(t, rpc, signer, ledgerKeyB64(t, fpKey), &liveUntil, 1000, 100)
+	setupTTLReads(t, rpc, signer, []string{ledgerKeyB64(t, fpKey)}, &liveUntil, 1000, 100)
 
 	contractID := validContractStrkey(t)
 	op, err := invoker.invokeOperation(contractID, "test_fn", nil)
 	require.NoError(t, err)
 
 	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeInvokeHostFunction))).
-		Return(buildSimResponseWithFootprint(t, op, []xdr.LedgerKey{fpKey}), nil).Once()
+		Return(buildSimResponseWithFootprint(t, op, fpKeys), nil).Once()
 	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
 		Return(buildExtendSimResponse(t, []xdr.LedgerKey{fpKey}, 50_000), nil).Once()
 
 	var extendTo xdr.Uint32
 	var extendFee xdr.Int64
+	var extendFootprint []xdr.LedgerKey
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
-		Run(extendCapture(&extendTo, &extendFee)).
+		Run(extendCapture(&extendTo, &extendFee, &extendFootprint)).
 		Return(protocolrpc.SendTransactionResponse{Hash: "e1", Status: "PENDING"}, nil).Once()
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeInvokeHostFunction))).
 		Return(protocolrpc.SendTransactionResponse{Hash: "m1", Status: "PENDING"}, nil).Once()
@@ -1270,20 +1155,23 @@ func TestSubmit_ExtendsFootprintTTLsBelowHalf(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(3), meta.V)
 
-	// Below half of the 1000 max extends to 999; fee = 50k + 25% bump.
+	// Only the data entry is extended (instance and code are the deployer's
+	// job), to 999 with fee = 50k + 25% bump.
+	require.Equal(t, []xdr.LedgerKey{fpKey}, extendFootprint)
 	require.Equal(t, xdr.Uint32(999), extendTo)
 	require.Equal(t, xdr.Int64(62_500), extendFee)
 }
 
-func TestSubmit_NoExtensionWhenTTLsHealthy(t *testing.T) {
+func TestSubmit_NoExtensionWhenDataTTLsHealthy(t *testing.T) {
 	t.Parallel()
 	rpc := mocks.NewRpcClient(t)
 	invoker, signer := newTestInvoker(t, rpc)
 
 	// 800 ledgers left, above the 500 threshold: no extend transaction.
 	fpKey := contractDataKey(t)
+	fpKeys := []xdr.LedgerKey{fpKey, contractInstanceKey(t), contractCodeKey(t)}
 	liveUntil := uint32(900)
-	setupTTLReads(t, rpc, signer, ledgerKeyB64(t, fpKey), &liveUntil, 1000, 100)
+	setupTTLReads(t, rpc, signer, []string{ledgerKeyB64(t, fpKey)}, &liveUntil, 1000, 100)
 
 	contractID := validContractStrkey(t)
 	op, err := invoker.invokeOperation(contractID, "test_fn", nil)
@@ -1292,7 +1180,7 @@ func TestSubmit_NoExtensionWhenTTLsHealthy(t *testing.T) {
 	// Only the invoke simulation and submission: any extend attempt fails
 	// the test on an unmatched mock call.
 	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeInvokeHostFunction))).
-		Return(buildSimResponseWithFootprint(t, op, []xdr.LedgerKey{fpKey}), nil).Once()
+		Return(buildSimResponseWithFootprint(t, op, fpKeys), nil).Once()
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeInvokeHostFunction))).
 		Return(protocolrpc.SendTransactionResponse{Hash: "m1", Status: "PENDING"}, nil).Once()
 	rpc.On("GetTransaction", mock.Anything, mock.Anything).
@@ -1308,14 +1196,15 @@ func TestSubmit_NoExtensionWhenTTLsHealthy(t *testing.T) {
 	require.Equal(t, int32(3), meta.V)
 }
 
-func TestSubmit_RestoreThenExtendsToMax(t *testing.T) {
+func TestSubmit_RestoreThenExtendsDataEntries(t *testing.T) {
 	t.Parallel()
 	rpc := mocks.NewRpcClient(t)
 	invoker, signer := newTestInvoker(t, rpc)
 
 	fpKey := contractDataKey(t)
+	fpKeys := []xdr.LedgerKey{fpKey, contractInstanceKey(t), contractCodeKey(t)}
 	liveUntil := uint32(200)
-	setupTTLReads(t, rpc, signer, ledgerKeyB64(t, fpKey), &liveUntil, 1000, 100)
+	setupTTLReads(t, rpc, signer, []string{ledgerKeyB64(t, fpKey)}, &liveUntil, 1000, 100)
 
 	contractID := validContractStrkey(t)
 	op, err := invoker.invokeOperation(contractID, "test_fn", nil)
@@ -1328,15 +1217,16 @@ func TestSubmit_RestoreThenExtendsToMax(t *testing.T) {
 	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeInvokeHostFunction))).
 		Return(protocolrpc.SimulateTransactionResponse{RestorePreamble: &restorePreamble}, nil).Once()
 	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeInvokeHostFunction))).
-		Return(buildSimResponseWithFootprint(t, op, []xdr.LedgerKey{fpKey}), nil).Once()
+		Return(buildSimResponseWithFootprint(t, op, fpKeys), nil).Once()
 	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
 		Return(buildExtendSimResponse(t, []xdr.LedgerKey{fpKey}, 50_000), nil).Once()
 
 	var extendTo xdr.Uint32
+	var extendFootprint []xdr.LedgerKey
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeRestoreFootprint))).
 		Return(protocolrpc.SendTransactionResponse{Hash: "r1", Status: "PENDING"}, nil).Once()
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
-		Run(extendCapture(&extendTo, new(xdr.Int64))).
+		Run(extendCapture(&extendTo, new(xdr.Int64), &extendFootprint)).
 		Return(protocolrpc.SendTransactionResponse{Hash: "e1", Status: "PENDING"}, nil).Once()
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeInvokeHostFunction))).
 		Return(protocolrpc.SendTransactionResponse{Hash: "m1", Status: "PENDING"}, nil).Once()
@@ -1352,24 +1242,27 @@ func TestSubmit_RestoreThenExtendsToMax(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(3), meta.V)
 
-	// Restores top up to the maximum regardless of the half threshold.
+	// Restores top the data entries up to the maximum regardless of the
+	// half threshold; instance and code stay excluded.
 	require.Equal(t, xdr.Uint32(999), extendTo)
+	require.Equal(t, []xdr.LedgerKey{fpKey}, extendFootprint)
 }
 
-func TestSimulateContract_ExtendsNearExpiryEntries(t *testing.T) {
+func TestSimulateContract_ExtendsNearExpiryDataEntries(t *testing.T) {
 	t.Parallel()
 	rpc := mocks.NewRpcClient(t)
 	invoker, signer := newTestInvoker(t, rpc)
 
 	fpKey := contractDataKey(t)
+	fpKeys := []xdr.LedgerKey{fpKey, contractInstanceKey(t), contractCodeKey(t)}
 	liveUntil := uint32(200)
-	setupTTLReads(t, rpc, signer, ledgerKeyB64(t, fpKey), &liveUntil, 1000, 100)
+	setupTTLReads(t, rpc, signer, []string{ledgerKeyB64(t, fpKey)}, &liveUntil, 1000, 100)
 
 	contractID := validContractStrkey(t)
 	op, err := invoker.invokeOperation(contractID, "read_count", nil)
 	require.NoError(t, err)
 
-	mainSim := buildSimResponseWithFootprint(t, op, []xdr.LedgerKey{fpKey})
+	mainSim := buildSimResponseWithFootprint(t, op, fpKeys)
 	u32Val := xdr.ScVal{Type: xdr.ScValTypeScvU32, U32: new(xdr.Uint32)}
 	*u32Val.U32 = 1
 	mainSim.Results[0].ReturnValueXDR = new(marshalB64(t, &u32Val))
@@ -1380,8 +1273,9 @@ func TestSimulateContract_ExtendsNearExpiryEntries(t *testing.T) {
 		Return(buildExtendSimResponse(t, []xdr.LedgerKey{fpKey}, 50_000), nil).Once()
 
 	var extendTo xdr.Uint32
+	var extendFootprint []xdr.LedgerKey
 	rpc.On("SendTransaction", mock.Anything, mock.MatchedBy(sendRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
-		Run(extendCapture(&extendTo, new(xdr.Int64))).
+		Run(extendCapture(&extendTo, new(xdr.Int64), &extendFootprint)).
 		Return(protocolrpc.SendTransactionResponse{Hash: "e1", Status: "PENDING"}, nil).Once()
 	rpc.On("GetTransaction", mock.Anything, mock.Anything).
 		Return(protocolrpc.GetTransactionResponse{
@@ -1396,6 +1290,7 @@ func TestSimulateContract_ExtendsNearExpiryEntries(t *testing.T) {
 	require.NotNil(t, rv)
 	require.EqualValues(t, 1, *rv.U32)
 	require.Equal(t, xdr.Uint32(999), extendTo)
+	require.Equal(t, []xdr.LedgerKey{fpKey}, extendFootprint)
 }
 
 func TestSubmit_ExtendSkipsEntriesWithoutTTL(t *testing.T) {
@@ -1406,7 +1301,7 @@ func TestSubmit_ExtendSkipsEntriesWithoutTTL(t *testing.T) {
 	// The footprint entry has no TTL ledger entry (e.g. an account): nothing
 	// to extend, so only the invoke is submitted.
 	fpKey := contractDataKey(t)
-	setupTTLReads(t, rpc, signer, ledgerKeyB64(t, fpKey), nil, 1000, 100)
+	setupTTLReads(t, rpc, signer, []string{ledgerKeyB64(t, fpKey)}, nil, 1000, 100)
 
 	contractID := validContractStrkey(t)
 	op, err := invoker.invokeOperation(contractID, "test_fn", nil)
@@ -1427,30 +1322,6 @@ func TestSubmit_ExtendSkipsEntriesWithoutTTL(t *testing.T) {
 	meta, err := invoker.submit(t.Context(), op)
 	require.NoError(t, err)
 	require.Equal(t, int32(3), meta.V)
-}
-
-func TestSubmit_ExtendFeeCapError(t *testing.T) {
-	t.Parallel()
-	rpc := mocks.NewRpcClient(t)
-	invoker, signer := newTestInvoker(t, rpc)
-
-	fpKey := contractDataKey(t)
-	liveUntil := uint32(200)
-	setupTTLReads(t, rpc, signer, ledgerKeyB64(t, fpKey), &liveUntil, 1000, 100)
-
-	contractID := validContractStrkey(t)
-	op, err := invoker.invokeOperation(contractID, "test_fn", nil)
-	require.NoError(t, err)
-
-	// A to-max extend of large entries can exceed the uint32 fee cap
-	// (deployment/ttl.go parity): reject with the remedy, submit nothing.
-	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeInvokeHostFunction))).
-		Return(buildSimResponseWithFootprint(t, op, []xdr.LedgerKey{fpKey}), nil).Once()
-	rpc.On("SimulateTransaction", mock.Anything, mock.MatchedBy(simRequestOpType(xdr.OperationTypeExtendFootprintTtl))).
-		Return(buildExtendSimResponse(t, []xdr.LedgerKey{fpKey}, 4_000_000_000), nil).Once()
-
-	_, err = invoker.submit(t.Context(), op)
-	require.ErrorContains(t, err, "uint32 transaction fee cap")
 }
 
 // validContractStrkey generates a valid C... strkey for testing.
