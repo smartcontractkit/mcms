@@ -79,6 +79,62 @@ func (_c *RpcClient_GetEvents_Call) RunAndReturn(run func(context.Context, proto
 	return _c
 }
 
+// GetLatestLedger provides a mock function with given fields: ctx
+func (_m *RpcClient) GetLatestLedger(ctx context.Context) (protocol.GetLatestLedgerResponse, error) {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetLatestLedger")
+	}
+
+	var r0 protocol.GetLatestLedgerResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context) (protocol.GetLatestLedgerResponse, error)); ok {
+		return rf(ctx)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context) protocol.GetLatestLedgerResponse); ok {
+		r0 = rf(ctx)
+	} else {
+		r0 = ret.Get(0).(protocol.GetLatestLedgerResponse)
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = rf(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// RpcClient_GetLatestLedger_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetLatestLedger'
+type RpcClient_GetLatestLedger_Call struct {
+	*mock.Call
+}
+
+// GetLatestLedger is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *RpcClient_Expecter) GetLatestLedger(ctx interface{}) *RpcClient_GetLatestLedger_Call {
+	return &RpcClient_GetLatestLedger_Call{Call: _e.mock.On("GetLatestLedger", ctx)}
+}
+
+func (_c *RpcClient_GetLatestLedger_Call) Run(run func(ctx context.Context)) *RpcClient_GetLatestLedger_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context))
+	})
+	return _c
+}
+
+func (_c *RpcClient_GetLatestLedger_Call) Return(_a0 protocol.GetLatestLedgerResponse, _a1 error) *RpcClient_GetLatestLedger_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *RpcClient_GetLatestLedger_Call) RunAndReturn(run func(context.Context) (protocol.GetLatestLedgerResponse, error)) *RpcClient_GetLatestLedger_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetLedgerEntries provides a mock function with given fields: ctx, req
 func (_m *RpcClient) GetLedgerEntries(ctx context.Context, req protocol.GetLedgerEntriesRequest) (protocol.GetLedgerEntriesResponse, error) {
 	ret := _m.Called(ctx, req)
