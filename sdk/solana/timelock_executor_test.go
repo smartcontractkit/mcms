@@ -134,7 +134,7 @@ func TestTimelockExecutor_Execute(t *testing.T) { //nolint:paralleltest
 			assertion: assertErrorEquals("unable to get InstructionData from batch operation: " +
 				"unable to parse program id from To field: " +
 				"unable to parse base58 solana program id: " +
-				"decode: invalid base58 digit ('l')"),
+				"decode: base58: invalid base58 character"),
 		},
 		{
 			name: "error: GetAccountInfo fails",

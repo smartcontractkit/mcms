@@ -216,12 +216,25 @@ func chunkIndexes(numItems int, chunkSize int) [][2]int {
 	return indexes
 }
 
+const (
+	// maxLegacyTransactionSize is the size cap of a legacy or v0 transaction, signatures included.
+	maxLegacyTransactionSize = 1232
+	// maxLoadedAccountsDataSize is the cluster cap on the account data a transaction loads (64 MiB). A legacy
+	// transaction gets it when it requests no limit; a v1 transaction must request it, since unset means 0.
+	maxLoadedAccountsDataSize = 64 * 1024 * 1024
+	microLamportsPerLamport   = 1_000_000
+	signatureSize             = 64
+)
+
 type sendTransactionOptions struct {
 	retries          int
 	delay            time.Duration
 	skipPreflight    bool
 	computeUnitLimit fees.ComputeUnitLimit
 	computeUnitPrice fees.ComputeUnitPrice
+	// v1Fallback sends a transaction that does not fit the legacy size cap as a v1 transaction
+	// (SIMD-0385, up to 4096 bytes) instead of letting the RPC reject it.
+	v1Fallback bool
 }
 
 var defaultSendTransactionOptions = func() *sendTransactionOptions {
@@ -238,6 +251,7 @@ var defaultSendTransactionOptions = func() *sendTransactionOptions {
 	// a higher limit
 	// computeUnitLimit := getenv("MCMS_SOLANA_COMPUTE_UNIT_LIMIT", 0, strconv.Atoi)
 	computeUnitLimit := getenv("MCMS_SOLANA_COMPUTE_UNIT_LIMIT", computebudget.MAX_COMPUTE_UNIT_LIMIT, strconv.Atoi)
+	v1Fallback := getenv("MCMS_SOLANA_TX_V1_FALLBACK", true, strconv.ParseBool)
 
 	return &sendTransactionOptions{
 		retries:          retries,
@@ -245,6 +259,7 @@ var defaultSendTransactionOptions = func() *sendTransactionOptions {
 		skipPreflight:    skipPreflight,
 		computeUnitPrice: fees.ComputeUnitPrice(computeUnitPrice),
 		computeUnitLimit: fees.ComputeUnitLimit(computeUnitLimit),
+		v1Fallback:       v1Fallback,
 	}
 }
 
@@ -276,6 +291,99 @@ func WithComputeUnitLimit(limit fees.ComputeUnitLimit) sendTransactionOption {
 	return func(opts *sendTransactionOptions) {
 		opts.computeUnitLimit = limit
 	}
+}
+
+// WithV1Fallback turns the v1 fallback for oversized transactions on or off (default on, or
+// MCMS_SOLANA_TX_V1_FALLBACK).
+func WithV1Fallback(enabled bool) sendTransactionOption {
+	return func(opts *sendTransactionOptions) {
+		opts.v1Fallback = enabled
+	}
+}
+
+// buildTransaction builds a legacy transaction with the compute budget of the options. When it does not fit the
+// legacy size cap and the v1 fallback is on, it builds a v1 transaction (SIMD-0385) instead, with the same compute
+// unit limit and priority fee in its inline config, since v1 does not accept ComputeBudget instructions.
+func buildTransaction(
+	instructions []solana.Instruction,
+	blockhash solana.Hash,
+	payer solana.PublicKey,
+	options *sendTransactionOptions,
+) (*solana.Transaction, error) {
+	tx, err := solana.NewTransaction(instructions, blockhash, solana.TransactionPayer(payer))
+	if err != nil {
+		return nil, err
+	}
+	if options.computeUnitPrice > 0 {
+		if err = fees.SetComputeUnitPrice(tx, options.computeUnitPrice); err != nil {
+			return nil, fmt.Errorf("failed to set compute unit price: %w", err)
+		}
+	}
+	if options.computeUnitLimit > 0 {
+		if err = fees.SetComputeUnitLimit(tx, options.computeUnitLimit); err != nil {
+			return nil, fmt.Errorf("failed to set compute unit limit: %w", err)
+		}
+	}
+
+	legacySize, err := signedTransactionSize(tx)
+	if err != nil {
+		return nil, err
+	}
+	if legacySize <= maxLegacyTransactionSize || !options.v1Fallback {
+		return tx, nil
+	}
+
+	v1Tx, err := solana.NewTransaction(instructions, blockhash,
+		solana.TransactionPayer(payer), solana.TransactionV1Config(v1TransactionConfig(options)))
+	if err != nil {
+		return nil, fmt.Errorf("transaction is %d bytes (legacy cap %d) and does not build as v1: %w",
+			legacySize, maxLegacyTransactionSize, err)
+	}
+	v1Size, err := signedTransactionSize(v1Tx)
+	if err != nil {
+		return nil, err
+	}
+	if v1Size > solana.MaxTransactionSizeV1 {
+		return nil, fmt.Errorf("transaction is too large: %d bytes as legacy (cap %d) and %d bytes as v1 (cap %d)",
+			legacySize, maxLegacyTransactionSize, v1Size, solana.MaxTransactionSizeV1)
+	}
+
+	return v1Tx, nil
+}
+
+// v1TransactionConfig carries the compute budget of the options into a v1 config. A v1 transaction gets 0 compute
+// units and 0 bytes of loaded account data unless it asks for them, so both are always set; with no compute unit
+// limit in the options, the cluster maximum is used. The priority fee is the total in lamports, rounded up.
+func v1TransactionConfig(options *sendTransactionOptions) solana.TransactionConfig {
+	limit := uint32(options.computeUnitLimit)
+	if limit == 0 {
+		limit = computebudget.MAX_COMPUTE_UNIT_LIMIT
+	}
+	config := solana.TransactionConfig{}.
+		WithComputeUnitLimit(limit).
+		WithLoadedAccountsDataSizeLimit(maxLoadedAccountsDataSize)
+	if options.computeUnitPrice > 0 {
+		microLamports := uint64(options.computeUnitPrice) * uint64(limit)
+		config = config.WithPriorityFee((microLamports + microLamportsPerLamport - 1) / microLamportsPerLamport)
+	}
+
+	return config
+}
+
+// signedTransactionSize is the wire size of the transaction once every required signature is added.
+func signedTransactionSize(tx *solana.Transaction) (int, error) {
+	message, err := tx.Message.MarshalBinary()
+	if err != nil {
+		return 0, fmt.Errorf("unable to serialize transaction message: %w", err)
+	}
+	signatures := int(tx.Message.Header.NumRequiredSignatures)
+	if tx.Message.GetVersion() == solana.MessageVersionV1 {
+		// v1: message followed by the signatures, with no length prefix.
+		return len(message) + signatures*signatureSize, nil
+	}
+
+	// legacy and v0: compact-u16 signature count (one byte below 128), the signatures, then the message.
+	return 1 + signatures*signatureSize + len(message), nil
 }
 
 func sendTransaction(
@@ -311,22 +419,13 @@ func sendTransaction(
 		return nil, errBlockHash
 	}
 
-	tx, err := solana.NewTransaction(instructions, hashRes.Value.Blockhash, solana.TransactionPayer(signerAndPayer.PublicKey()))
+	tx, err := buildTransaction(instructions, hashRes.Value.Blockhash, signerAndPayer.PublicKey(), sendTransactionOptions)
 	if err != nil {
 		return nil, err
 	}
-
-	if sendTransactionOptions.computeUnitPrice > 0 {
-		err = fees.SetComputeUnitPrice(tx, sendTransactionOptions.computeUnitPrice)
-		if err != nil {
-			return nil, fmt.Errorf("failed to set compute unit price: %w", err)
-		}
-	}
-	if sendTransactionOptions.computeUnitLimit > 0 {
-		err = fees.SetComputeUnitLimit(tx, sendTransactionOptions.computeUnitLimit)
-		if err != nil {
-			return nil, fmt.Errorf("failed to set compute unit limit: %w", err)
-		}
+	isV1 := tx.Message.GetVersion() == solana.MessageVersionV1
+	if isV1 {
+		logger.Infof("transaction exceeds the %d-byte legacy cap: sending it as a v1 transaction", maxLegacyTransactionSize)
 	}
 
 	// build signers map
@@ -382,6 +481,9 @@ func sendTransaction(
 	}
 
 	v := uint64(0)
+	if isV1 {
+		v = 1 // the RPC refuses to return a v1 transaction unless asked for that version
+	}
 	var errGetTx error
 	var transactionRes *rpc.GetTransactionResult
 	txOpts := &rpc.GetTransactionOpts{Commitment: commitment, MaxSupportedTransactionVersion: &v}

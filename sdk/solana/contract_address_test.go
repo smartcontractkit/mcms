@@ -39,7 +39,7 @@ func TestParseContractAddress(t *testing.T) {
 		{
 			name:    "failure: invalid program id",
 			address: "invalid-program-id.pda-seed",
-			wantErr: "unable to parse base58 solana program id: decode: invalid base58 digit",
+			wantErr: "unable to parse base58 solana program id: decode: base58: invalid base58 character",
 		},
 	}
 	for _, tt := range tests {
