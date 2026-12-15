@@ -33,7 +33,7 @@ func (s *TestSuite) TestTimelockExecute() {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	s.T().Cleanup(cancel)
 
-	token.SetProgramID(solana.Token2022ProgramID)
+	s.Require().NoError(token.SetProgramID(solana.Token2022ProgramID))
 	s.SetupMCM(testTimelockExecuteID)
 	s.SetupTimelock(testTimelockExecuteID, 1)
 
