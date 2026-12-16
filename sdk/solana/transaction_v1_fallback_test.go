@@ -1,13 +1,20 @@
 package solana
 
 import (
+	"context"
+	"encoding/base64"
+	"fmt"
 	"testing"
 
 	"github.com/gagliardetto/solana-go"
 	computebudget "github.com/gagliardetto/solana-go/programs/compute-budget"
+	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/smartcontractkit/chainlink-ccip/chains/solana/utils/fees"
+
+	"github.com/smartcontractkit/mcms/types"
 )
 
 // testInstruction is an instruction of the given data size with a few distinct accounts, like an MCM execute.
@@ -145,6 +152,59 @@ func TestV1TransactionConfig(t *testing.T) {
 			require.Equal(t, tt.wantFee, config.PriorityFee)
 		})
 	}
+}
+
+func TestSimulator_OversizedOperationIsSimulatedAsV1(t *testing.T) {
+	t.Parallel()
+
+	auth, err := solana.NewRandomPrivateKey()
+	require.NoError(t, err)
+	executor, client := newTestExecutor(t, auth, testChainSelector)
+	simulator := NewSimulator(executor)
+
+	ix := testInstruction(t, 1_500)
+	data, err := ix.Data()
+	require.NoError(t, err)
+	tx, err := NewTransaction(ix.ProgramID().String(), data, nil, ix.Accounts(), "solana-testing", []string{})
+	require.NoError(t, err)
+
+	client.EXPECT().CallForInto(
+		anyContext, mock.Anything, "getLatestBlockhash", []any{rpc.M{"commitment": rpc.CommitmentFinalized}},
+	).RunAndReturn(func(_ context.Context, output any, _ string, _ []any) error {
+		result, ok := output.(**rpc.GetLatestBlockhashResult)
+		require.True(t, ok)
+		*result = &rpc.GetLatestBlockhashResult{Value: &rpc.LatestBlockhashResult{Blockhash: solana.Hash{1}}}
+
+		return nil
+	}).Once()
+
+	var wire []byte
+	client.EXPECT().CallForInto(
+		anyContext, mock.Anything, "simulateTransaction", mock.Anything,
+	).RunAndReturn(func(_ context.Context, output any, _ string, params []any) error {
+		encoded, ok := params[0].(string)
+		require.True(t, ok)
+		decoded, decodeErr := base64.StdEncoding.DecodeString(encoded)
+		require.NoError(t, decodeErr)
+		wire = decoded
+
+		result, ok := output.(**rpc.SimulateTransactionResponse)
+		require.True(t, ok)
+		*result = &rpc.SimulateTransactionResponse{Value: &rpc.SimulateTransactionResult{}}
+
+		return nil
+	}).Once()
+
+	err = simulator.SimulateOperation(context.Background(), types.ChainMetadata{
+		MCMAddress: fmt.Sprintf("%s.%s", testMCMProgramID.String(), testPDASeed),
+	}, types.Operation{Transaction: tx, ChainSelector: testChainSelector})
+	require.NoError(t, err)
+
+	// the RPC receives the v1 transaction that will be sent, not a legacy one over the cap
+	require.NotEmpty(t, wire)
+	require.Equal(t, byte(0x81), wire[0], "v1 wire prefix")
+	require.Greater(t, len(wire), maxLegacyTransactionSize)
+	require.LessOrEqual(t, len(wire), solana.MaxTransactionSizeV1)
 }
 
 func ptr[T any](v T) *T { return &v }

@@ -370,6 +370,34 @@ func v1TransactionConfig(options *sendTransactionOptions) solana.TransactionConf
 	return config
 }
 
+// simulateTransaction simulates the instructions as one transaction signed by the signer. It builds the
+// transaction like sendTransaction does, so an operation over the legacy size cap is simulated as the v1
+// transaction it will be sent as, instead of being rejected by the RPC. As before, no compute budget is set.
+func simulateTransaction(
+	ctx context.Context,
+	client *rpc.Client,
+	instructions []solana.Instruction,
+	signer solana.PrivateKey,
+) (*rpc.SimulateTransactionResponse, error) {
+	hashRes, err := client.GetLatestBlockhash(ctx, rpc.CommitmentFinalized)
+	if err != nil {
+		return nil, err
+	}
+
+	options := defaultSendTransactionOptions()
+	options.computeUnitLimit = 0
+	options.computeUnitPrice = 0
+	tx, err := buildTransaction(instructions, hashRes.Value.Blockhash, signer.PublicKey(), options)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.Sign(func(solana.PublicKey) *solana.PrivateKey { return &signer }); err != nil {
+		return nil, err
+	}
+
+	return client.SimulateTransactionWithOpts(ctx, tx, &rpc.SimulateTransactionOpts{Commitment: rpc.CommitmentConfirmed})
+}
+
 // signedTransactionSize is the wire size of the transaction once every required signature is added.
 func signedTransactionSize(tx *solana.Transaction) (int, error) {
 	message, err := tx.Message.MarshalBinary()

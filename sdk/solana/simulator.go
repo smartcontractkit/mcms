@@ -12,8 +12,6 @@ import (
 
 	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
-
-	solanaCommon "github.com/smartcontractkit/chainlink-ccip/chains/solana/utils/common"
 )
 
 var _ sdk.Simulator = &Simulator{}
@@ -93,8 +91,7 @@ func (s *Simulator) collectInstructions(
 
 // sendAndConfirm contains the common logic for simulating instructions.
 func (s *Simulator) simulate(ctx context.Context) error {
-	result, err := solanaCommon.SimulateTransactionWithOpts(ctx, s.executor.client, s.instructions,
-		s.executor.auth, rpc.SimulateTransactionOpts{Commitment: rpc.CommitmentConfirmed})
+	result, err := simulateTransaction(ctx, s.executor.client, s.instructions, s.executor.auth)
 	if err != nil {
 		return fmt.Errorf("unable to simulate instruction: %w", err)
 	}
