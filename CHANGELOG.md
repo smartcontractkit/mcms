@@ -1,5 +1,12 @@
 # @smartcontractkit/mcms
 
+## [0.58.0](https://github.com/smartcontractkit/mcms/compare/v0.57.0...v0.58.0) (2026-12-16)
+
+
+### Features
+
+* **solana:** send transactions over the legacy size limit as v1 transactions ([#941](https://github.com/smartcontractkit/mcms/issues/941)) ([85bb271](https://github.com/smartcontractkit/mcms/commit/85bb27109a8166a32e549ae70585cf089bbc69a7))
+
 ## [0.57.0](https://github.com/smartcontractkit/mcms/compare/v0.56.3...v0.57.0) (2026-12-07)
 
 
