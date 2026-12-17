@@ -606,6 +606,7 @@ func scheduleAndExecuteGrantRolesProposal(t *testing.T, targetRoles []common.Has
 	requireOperationPending(t, tExecutable, &proposal, opIdx)
 	requireOperationNotReady(t, tExecutable, &proposal, opIdx)
 	requireOperationNotDone(t, tExecutable, &proposal, opIdx)
+	requireOperationNotReadyNorDone(t, tExecutable, &proposal, opIdx)
 
 	// sleep for 5 seconds and then mine a block
 	require.NoError(t, sim.Backend.AdjustTime(5*time.Second))
@@ -614,6 +615,7 @@ func scheduleAndExecuteGrantRolesProposal(t *testing.T, targetRoles []common.Has
 	requireOperationPending(t, tExecutable, &proposal, opIdx)
 	requireOperationReady(t, tExecutable, &proposal, opIdx)
 	requireOperationNotDone(t, tExecutable, &proposal, opIdx)
+	requireOperationReadyOrDone(t, tExecutable, &proposal, opIdx)
 
 	// Execute the proposal
 	_, err = tExecutable.Execute(ctx, opIdx)
@@ -623,6 +625,7 @@ func scheduleAndExecuteGrantRolesProposal(t *testing.T, targetRoles []common.Has
 	requireOperationNotPending(t, tExecutable, &proposal, opIdx)
 	requireOperationNotReady(t, tExecutable, &proposal, opIdx)
 	requireOperationDone(t, tExecutable, &proposal, opIdx)
+	requireOperationReadyOrDone(t, tExecutable, &proposal, opIdx)
 
 	// Check the state of the timelock contract
 	for _, role := range targetRoles {
@@ -824,6 +827,318 @@ func TestTimelockExecutable_GetChainSpecificIndex(t *testing.T) {
 	})
 }
 
+func TestTimelockExecutable_IsOperationReadyOrDone(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tx := types.Transaction{
+		To:               "0x9012",
+		AdditionalFields: json.RawMessage([]byte(`{"value": 0}`)),
+		Data:             common.Hex2Bytes("0x0"),
+		ContractType:     "Test contract",
+		Tags:             []string{"testTag1", "testTag2"},
+	}
+	defaultProposal := func() *TimelockProposal {
+		return &TimelockProposal{
+			Version:              "v1",
+			Kind:                 types.KindTimelockProposal,
+			Description:          "description",
+			ValidUntil:           2004259681,
+			OverridePreviousRoot: false,
+			Signatures:           []types.Signature{},
+			ChainMetadata: map[types.ChainSelector]types.ChainMetadata{
+				chaintest.Chain1Selector: {
+					StartingOpCount: 1,
+					MCMAddress:      "0x1234",
+				},
+			},
+			Action:            types.TimelockActionSchedule,
+			Delay:             types.MustParseDuration("1h"),
+			TimelockAddresses: map[types.ChainSelector]string{chaintest.Chain1Selector: "0x5678"},
+			Operations: []types.BatchOperation{
+				{ChainSelector: chaintest.Chain1Selector, Transactions: []types.Transaction{tx}},
+				{ChainSelector: chaintest.Chain1Selector, Transactions: []types.Transaction{tx}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		setup   func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor
+		index   int
+		wantErr string
+	}{
+		{
+			name: "success: operation is ready",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor := mocks.NewTimelockExecutor(t)
+				executor.EXPECT().
+					IsOperationReady(ctx, "0x5678", mock.Anything).
+					Return(true, nil).Once()
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{chaintest.Chain1Selector: executor}
+			},
+		},
+		{
+			name: "success: operation is done",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor := mocks.NewTimelockExecutor(t)
+				executor.EXPECT().
+					IsOperationReady(ctx, "0x5678", mock.Anything).
+					Return(false, nil).Once()
+				executor.EXPECT().
+					IsOperationDone(ctx, "0x5678", mock.Anything).
+					Return(true, nil).Once()
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{chaintest.Chain1Selector: executor}
+			},
+		},
+		{
+			name: "failure: operation is neither ready nor done",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor := mocks.NewTimelockExecutor(t)
+				executor.EXPECT().
+					IsOperationReady(ctx, "0x5678", mock.Anything).
+					Return(false, nil).Once()
+				executor.EXPECT().
+					IsOperationDone(ctx, "0x5678", mock.Anything).
+					Return(false, nil).Once()
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{chaintest.Chain1Selector: executor}
+			},
+			index:   1,
+			wantErr: "operation 1 is not ready nor done",
+		},
+		{
+			name: "failure: is operation ready error",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor := mocks.NewTimelockExecutor(t)
+				executor.EXPECT().
+					IsOperationReady(ctx, "0x5678", mock.Anything).
+					Return(false, errors.New("is operation ready error")).Once()
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{chaintest.Chain1Selector: executor}
+			},
+			wantErr: "is operation ready error",
+		},
+		{
+			name: "failure: is operation done error",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor := mocks.NewTimelockExecutor(t)
+				executor.EXPECT().
+					IsOperationReady(ctx, "0x5678", mock.Anything).
+					Return(false, nil).Once()
+				executor.EXPECT().
+					IsOperationDone(ctx, "0x5678", mock.Anything).
+					Return(false, errors.New("is operation done error")).Once()
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{chaintest.Chain1Selector: executor}
+			},
+			wantErr: "is operation done error",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			timelockExecutable, err := NewTimelockExecutable(ctx, defaultProposal(), tt.setup(t))
+			require.NoError(t, err)
+
+			err = timelockExecutable.IsOperationReadyOrDone(ctx, tt.index)
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestTimelockExecutable_IsChainReadyOrDone(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tx := types.Transaction{
+		To:               "0x9012",
+		AdditionalFields: json.RawMessage([]byte(`{"value": 0}`)),
+		Data:             common.Hex2Bytes("0x0"),
+		ContractType:     "Test contract",
+		Tags:             []string{"testTag1", "testTag2"},
+	}
+	defaultProposal := func() *TimelockProposal {
+		return &TimelockProposal{
+			Version:              "v1",
+			Kind:                 types.KindTimelockProposal,
+			Description:          "description",
+			ValidUntil:           2004259681,
+			OverridePreviousRoot: false,
+			Signatures:           []types.Signature{},
+			ChainMetadata: map[types.ChainSelector]types.ChainMetadata{
+				chaintest.Chain1Selector: {
+					StartingOpCount: 1,
+					MCMAddress:      "0x1234",
+				},
+				chaintest.Chain2Selector: {
+					StartingOpCount: 1,
+					MCMAddress:      "0x4321",
+				},
+			},
+			Action: types.TimelockActionSchedule,
+			Delay:  types.MustParseDuration("1h"),
+			TimelockAddresses: map[types.ChainSelector]string{
+				chaintest.Chain1Selector: "0x5678",
+				chaintest.Chain2Selector: "0x8765",
+			},
+			Operations: []types.BatchOperation{
+				{ChainSelector: chaintest.Chain1Selector, Transactions: []types.Transaction{tx}},
+				{ChainSelector: chaintest.Chain2Selector, Transactions: []types.Transaction{tx}},
+				{ChainSelector: chaintest.Chain1Selector, Transactions: []types.Transaction{tx}},
+			},
+		}
+	}
+	// operations 0 and 2 belong to chain 1, operation 1 belongs to chain 2.
+	op0ID := [32]uint8{0x25, 0x68, 0x77, 0x29, 0xde, 0x1f, 0x40, 0x67, 0x72, 0xe4, 0xbc, 0xe3, 0xf0, 0xab, 0x89, 0x6, 0x32, 0x99, 0x18, 0xfd, 0x7c, 0x25, 0x8f, 0xb3, 0x1d, 0xa2, 0x30, 0x8, 0x31, 0xe2, 0x75, 0x6a}
+	op2ID := [32]uint8{0x97, 0x72, 0x87, 0x9b, 0xdc, 0xaf, 0x23, 0xb9, 0x85, 0x27, 0x65, 0x44, 0x8, 0xae, 0xf1, 0x90, 0x4d, 0x7e, 0x3c, 0x89, 0xa0, 0x63, 0x2f, 0x84, 0xb4, 0xce, 0xd5, 0x4, 0xb7, 0xbf, 0xfa, 0xbe}
+
+	tests := []struct {
+		name          string
+		setup         func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor
+		chainSelector types.ChainSelector
+		wantErr       string
+	}{
+		{
+			name: "success: all chain operations are ready or done",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor1 := mocks.NewTimelockExecutor(t)
+				executor1.EXPECT().
+					IsOperationReady(ctx, "0x5678", op0ID).
+					Return(true, nil).Once()
+				executor1.EXPECT().
+					IsOperationReady(ctx, "0x5678", op2ID).
+					Return(false, nil).Once()
+				executor1.EXPECT().
+					IsOperationDone(ctx, "0x5678", op2ID).
+					Return(true, nil).Once()
+				executor2 := mocks.NewTimelockExecutor(t)
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{
+					chaintest.Chain1Selector: executor1,
+					chaintest.Chain2Selector: executor2,
+				}
+			},
+			chainSelector: chaintest.Chain1Selector,
+		},
+		{
+			name: "success: chain without operations",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{
+					chaintest.Chain1Selector: mocks.NewTimelockExecutor(t),
+					chaintest.Chain2Selector: mocks.NewTimelockExecutor(t),
+				}
+			},
+			chainSelector: chaintest.Chain3Selector,
+		},
+		{
+			name: "failure: a chain operation is neither ready nor done",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor1 := mocks.NewTimelockExecutor(t)
+				executor1.EXPECT().
+					IsOperationReady(ctx, "0x5678", op0ID).
+					Return(true, nil).Once()
+				executor1.EXPECT().
+					IsOperationReady(ctx, "0x5678", op2ID).
+					Return(false, nil).Once()
+				executor1.EXPECT().
+					IsOperationDone(ctx, "0x5678", op2ID).
+					Return(false, nil).Once()
+				executor2 := mocks.NewTimelockExecutor(t)
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{
+					chaintest.Chain1Selector: executor1,
+					chaintest.Chain2Selector: executor2,
+				}
+			},
+			chainSelector: chaintest.Chain1Selector,
+			wantErr:       "operation 2 is not ready nor done",
+		},
+		{
+			name: "failure: stops at the first operation that is neither ready nor done",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				// Only the first chain 1 operation is queried.
+				executor1 := mocks.NewTimelockExecutor(t)
+				executor1.EXPECT().
+					IsOperationReady(ctx, "0x5678", op0ID).
+					Return(false, nil).Once()
+				executor1.EXPECT().
+					IsOperationDone(ctx, "0x5678", op0ID).
+					Return(false, nil).Once()
+				executor2 := mocks.NewTimelockExecutor(t)
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{
+					chaintest.Chain1Selector: executor1,
+					chaintest.Chain2Selector: executor2,
+				}
+			},
+			chainSelector: chaintest.Chain1Selector,
+			wantErr:       "operation 0 is not ready nor done",
+		},
+		{
+			name: "failure: executor error",
+			setup: func(t *testing.T) map[types.ChainSelector]sdk.TimelockExecutor {
+				t.Helper()
+
+				executor1 := mocks.NewTimelockExecutor(t)
+				executor2 := mocks.NewTimelockExecutor(t)
+				executor1.EXPECT().
+					IsOperationReady(ctx, "0x5678", op0ID).
+					Return(false, errors.New("is operation ready error")).Once()
+
+				return map[types.ChainSelector]sdk.TimelockExecutor{
+					chaintest.Chain1Selector: executor1,
+					chaintest.Chain2Selector: executor2,
+				}
+			},
+			chainSelector: chaintest.Chain1Selector,
+			wantErr:       "is operation ready error",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			timelockExecutable, err := NewTimelockExecutable(ctx, defaultProposal(), tt.setup(t))
+			require.NoError(t, err)
+
+			err = timelockExecutable.IsChainReadyOrDone(ctx, tt.chainSelector)
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func requireOperationPending(t *testing.T, tExecutable *TimelockExecutable, proposal *TimelockProposal, opIdx int) {
 	t.Helper()
 	ctx := t.Context()
@@ -887,5 +1202,27 @@ func requireOperationNotDone(t *testing.T, tExecutable *TimelockExecutable, prop
 	for chainSelector := range proposal.ChainMetadata {
 		err = tExecutable.IsChainDone(ctx, chainSelector)
 		require.ErrorContains(t, err, "operation 0 is not done")
+	}
+}
+
+func requireOperationReadyOrDone(t *testing.T, tExecutable *TimelockExecutable, proposal *TimelockProposal, opIdx int) {
+	t.Helper()
+	ctx := t.Context()
+	err := tExecutable.IsOperationReadyOrDone(ctx, opIdx)
+	require.NoError(t, err)
+	for chainSelector := range proposal.ChainMetadata {
+		err = tExecutable.IsChainReadyOrDone(ctx, chainSelector)
+		require.NoError(t, err)
+	}
+}
+
+func requireOperationNotReadyNorDone(t *testing.T, tExecutable *TimelockExecutable, proposal *TimelockProposal, opIdx int) {
+	t.Helper()
+	ctx := t.Context()
+	err := tExecutable.IsOperationReadyOrDone(ctx, opIdx)
+	require.ErrorContains(t, err, "operation 0 is not ready nor done")
+	for chainSelector := range proposal.ChainMetadata {
+		err = tExecutable.IsChainReadyOrDone(ctx, chainSelector)
+		require.ErrorContains(t, err, "operation 0 is not ready nor done")
 	}
 }
