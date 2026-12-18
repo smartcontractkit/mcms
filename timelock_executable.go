@@ -178,6 +178,50 @@ func (t *TimelockExecutable) IsOperationDone(ctx context.Context, idx int) error
 	return nil
 }
 
+// IsChainReadyOrDone checks if all operations in a chain are either ready
+// or done.
+func (t *TimelockExecutable) IsChainReadyOrDone(ctx context.Context, chainSelector types.ChainSelector) error {
+	// Check readiness for each global operation in the proposal
+	for globalIndex, op := range t.proposal.Operations {
+		if op.ChainSelector == chainSelector {
+			err := t.IsOperationReadyOrDone(ctx, globalIndex)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func (t *TimelockExecutable) IsOperationReadyOrDone(ctx context.Context, idx int) error {
+	op := t.proposal.Operations[idx]
+
+	cs := op.ChainSelector
+	timelock := t.proposal.TimelockAddresses[cs]
+
+	operationID, err := t.GetOpID(ctx, idx, op, cs)
+	if err != nil {
+		return fmt.Errorf("unable to get operation ID: %w", err)
+	}
+
+	isReady, err := t.executors[cs].IsOperationReady(ctx, timelock, operationID)
+	if err != nil {
+		return err
+	}
+	if !isReady {
+		isDone, err := t.executors[cs].IsOperationDone(ctx, timelock, operationID)
+		if err != nil {
+			return err
+		}
+		if !isDone {
+			return &OperationNotReadyNorDoneError{OpIndex: idx}
+		}
+	}
+
+	return nil
+}
+
 type Option func(*executeOptions)
 
 type executeOptions struct {
