@@ -1,5 +1,12 @@
 # @smartcontractkit/mcms
 
+## [0.59.0](https://github.com/smartcontractkit/mcms/compare/v0.58.0...v0.59.0) (2026-12-24)
+
+
+### Features
+
+* add TimelockExecutable.isTimelockReadyOrDone() ([#946](https://github.com/smartcontractkit/mcms/issues/946)) ([a9312d5](https://github.com/smartcontractkit/mcms/commit/a9312d5031d2ccad36092d681a7235de08c0a73b))
+
 ## [0.58.0](https://github.com/smartcontractkit/mcms/compare/v0.57.0...v0.58.0) (2026-12-16)
 
 
