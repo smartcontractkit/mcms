@@ -32,7 +32,7 @@ require (
 	github.com/smartcontractkit/chainlink-stellar/bindings v0.0.0-20261201142319-00480c1597ce
 	github.com/smartcontractkit/chainlink-stellar/deployment v0.0.0-20261201142319-00480c1597ce
 	github.com/smartcontractkit/chainlink-sui v0.0.0-20260630144638-b69f16bdddd8
-	github.com/smartcontractkit/chainlink-testing-framework/framework v0.16.9
+	github.com/smartcontractkit/chainlink-testing-framework/framework v0.17.5
 	github.com/smartcontractkit/chainlink-ton v1.0.5-0.20261207115200-61c9709944d5
 	github.com/smartcontractkit/chainlink-ton/cciplib v0.1.1-0.20261207115200-61c9709944d5
 	github.com/smartcontractkit/freeport v0.1.3-0.20250828155247-add56fa28aad
@@ -119,6 +119,7 @@ require (
 	github.com/deckarep/golang-set/v2 v2.9.0 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
 	github.com/distribution/reference v0.6.0 // indirect
+	github.com/docker/docker v28.5.1+incompatible // indirect
 	github.com/docker/go-connections v0.7.0 // indirect
 	github.com/docker/go-units v0.5.0 // indirect
 	github.com/ebitengine/purego v0.10.1 // indirect
@@ -221,7 +222,8 @@ require (
 	github.com/moby/moby/client v0.5.0 // indirect
 	github.com/moby/patternmatcher v0.6.1 // indirect
 	github.com/moby/spdystream v0.5.1 // indirect
-	github.com/moby/sys/sequential v0.7.0 // indirect
+	github.com/moby/sys/atomicwriter v0.2.0 // indirect
+	github.com/moby/sys/sequential v0.8.0 // indirect
 	github.com/moby/sys/user v0.4.1 // indirect
 	github.com/moby/sys/userns v0.1.0 // indirect
 	github.com/moby/term v0.5.2 // indirect
