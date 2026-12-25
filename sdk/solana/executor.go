@@ -2,6 +2,7 @@ package solana
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gagliardetto/solana-go"
 	"github.com/gagliardetto/solana-go/rpc"
+	"github.com/gagliardetto/solana-go/rpc/jsonrpc"
 
 	"github.com/smartcontractkit/chainlink-ccip/chains/solana/contracts/tests/config"
 	"github.com/smartcontractkit/chainlink-ccip/chains/solana/gobindings/v0_1_1/mcm"
@@ -325,5 +327,13 @@ func solanaSignatures(signatures []types.Signature) []mcm.Signature {
 var accountAlreadyInUsePattern = regexp.MustCompile(`Allocate: account Address.*already in use`)
 
 func isAccountAlreadyInUseError(err error) bool {
-	return accountAlreadyInUsePattern.MatchString(err.Error())
+	if accountAlreadyInUsePattern.MatchString(err.Error()) {
+		return true
+	}
+
+	// The readable send error shows only the last simulation log lines. The full RPC error
+	// holds all of them.
+	var rpcErr *jsonrpc.RPCError
+
+	return errors.As(err, &rpcErr) && accountAlreadyInUsePattern.MatchString(rpcErr.Error())
 }
